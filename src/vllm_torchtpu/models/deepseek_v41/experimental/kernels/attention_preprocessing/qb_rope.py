@@ -373,11 +373,11 @@ def _segment_call(
         pl.BlockSpec(weight_scale.shape, lambda h, t, *_: (0,), once),
         pl.BlockSpec((tb, rotary_dim), rows),
     ]
-    operands = [qr, weight, weight_scale, rope_rows]
+    operands = [qr, pltpu.with_memory_space_constraint(weight, pltpu.HBM), weight_scale, rope_rows]
     aliases = {}
     if out is not None:
         in_specs.append(pl.BlockSpec(memory_space=pltpu.HBM))
-        operands.append(out)
+        operands.append(pltpu.with_memory_space_constraint(out, pltpu.HBM))
         aliases = {len(operands) - 1: 0}
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=0,
@@ -411,7 +411,9 @@ def _segment_call(
     return pl.pallas_call(
         kernel,
         grid_spec=grid_spec,
-        out_shape=jax.ShapeDtypeStruct((out_tokens, heads, head_dim), jnp.bfloat16),
+        # Pin out_hbm to HBM so XLA MSA does not promote it to VMEM S(1) when
+        # a downstream slice/op consumes it (which mislowers the u32 bitcast DMA on v6e).
+        out_shape=pltpu.HBM((out_tokens, heads, head_dim), jnp.bfloat16),
         input_output_aliases=aliases,
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary", "arbitrary"),
