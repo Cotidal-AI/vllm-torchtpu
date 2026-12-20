@@ -1043,7 +1043,9 @@ def csa2(
     if (tpu_info.num_accumulators or 0) > 0:
         bq = min(bq, tokens, tpu_info.num_accumulators // (pl.cdiv(heads, 16) * 4))
     else:
-        bq = min(bq, tokens)
+        # Match v7x's head-scaled bq cap so VMEM-backed accumulators stay well
+        # within the default 32 MiB scoped VMEM budget (bq<=8 for H=64, <=4 for H=128).
+        bq = min(bq, tokens, max(1, 32 // pl.cdiv(heads, 16)))
     fixed_tiles = batch == 1 and tokens % bq == 0
     tile_capacity = (
         tokens // bq if fixed_tiles else min(tokens, pl.cdiv(tokens, bq) + batch)

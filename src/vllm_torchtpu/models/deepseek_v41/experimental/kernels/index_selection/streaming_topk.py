@@ -106,6 +106,15 @@ def _buffer_sizes(k, width, block_size, threshold, mapping_width, info, sc):
     )
 
 
+def _vmem_budget(sc) -> int:
+    # Leave compiler scratch headroom on chips with smaller SC VMEM (e.g. v6e 256 KiB).
+    return (
+        int(sc.vmem_capacity_bytes * 0.75)
+        if sc.vmem_capacity_bytes < 512 * 1024
+        else sc.vmem_capacity_bytes
+    )
+
+
 def is_supported(
     width: int,
     k: int,
@@ -130,7 +139,7 @@ def is_supported(
     )
     return (
         sizes.resident_bytes + jnp.dtype(jnp.float32).itemsize * block_size
-        <= sc.vmem_capacity_bytes
+        <= _vmem_budget(sc)
     )
 
 
@@ -278,12 +287,7 @@ def streaming_topk(
     candidate_bytes = score_bytes * capacity + id_bytes * id_capacity
     # A second candidate bank removes compaction's read/write alias. Keep the
     # ordered in-place path when the caller's capacity exhausts VMEM.
-    # Leave compiler scratch headroom on chips with smaller SC VMEM (e.g. v6e 256 KiB).
-    vmem_budget = (
-        int(info.vmem_capacity_bytes * 0.75)
-        if info.vmem_capacity_bytes < 512 * 1024
-        else info.vmem_capacity_bytes
-    )
+    vmem_budget = _vmem_budget(info)
     candidate_buffers = (
         2
         if resident_bytes + candidate_bytes + score_bytes * block_size <= vmem_budget
