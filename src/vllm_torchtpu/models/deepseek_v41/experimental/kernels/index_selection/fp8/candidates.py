@@ -822,16 +822,38 @@ def gather_candidate_keys(
     count = physical_block_ids.size
     per_page = PAGE_RECORDS // block
     source_per_page = layout.page_size // block
+    # Clamp v7x-tuned (group, buffers) to fit smaller SparseCore VMEM (e.g. v6e 256 KiB)
+    # with headroom for metadata buffers and compiler temporaries.
+    vmem_words = (
+        int(info.vmem_capacity_bytes // 4 * 0.85)
+        if info.vmem_capacity_bytes < 512 * 1024
+        else info.vmem_capacity_bytes // 4
+    )
+    group_align = max(lanes, per_page)
+
+    def _scratch_words(g: int, b: int) -> int:
+        s = g * PAGE_ROWS
+        return b * (s * (block + len(banks)) + lanes) + lanes
+
+    while _scratch_words(group, buffers) + group * lanes + 4096 > vmem_words:
+        if buffers > 2:
+            buffers -= 1
+        elif group > group_align:
+            group = max(group_align, (group // 2) // group_align * group_align)
+        elif buffers > 1:
+            buffers = 1
+        else:
+            break
     span = group * PAGE_ROWS
     per_unit = pl.cdiv(count, units * group) * group
     steps = per_unit // group
-    scratch_words = buffers * (span * (block + len(banks)) + lanes) + lanes
-    metadata_rows = min(
-        pl.cdiv(per_unit, group * lanes) * group * lanes,
-        (info.vmem_capacity_bytes // 4 - scratch_words - 4096)
-        // (group * lanes)
-        * group
-        * lanes,
+    scratch_words = _scratch_words(group, buffers)
+    metadata_rows = max(
+        group * lanes,
+        min(
+            pl.cdiv(per_unit, group * lanes) * group * lanes,
+            (vmem_words - scratch_words - 4096) // (group * lanes) * group * lanes,
+        ),
     )
     meta_steps = metadata_rows // group
     ids = jnp.pad(
@@ -963,7 +985,9 @@ def gather_candidate_keys(
                             selected.reshape(-1)[pl.ds(index * group + i, lanes)] >= 0
                         )
 
-                    @plsc.parallel_loop(0, span, lanes, unroll=8)
+                    @plsc.parallel_loop(
+                        0, span, lanes, unroll=min(8, max(1, span // lanes))
+                    )
                     def fragment_addresses(i):
                         segment = i + jnp.arange(lanes)
                         field = segment // per_page % PAGE_ROWS
