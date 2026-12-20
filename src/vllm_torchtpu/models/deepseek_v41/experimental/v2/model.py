@@ -1633,25 +1633,31 @@ class DeepseekV41ForCausalLM(
         if parallel.pipeline_parallel_size != 1:
             raise NotImplementedError("V4.1 TPU currently requires PP1")
         if parallel.data_parallel_size > 1:
+            has_engram = bool(
+                getattr(
+                    vllm_config.model_config.hf_text_config, "engram_layer_ids", ()
+                )
+            )
             if (
                 parallel.tensor_parallel_size != 1
                 or not parallel.enable_expert_parallel
-                or not engram_cpu_offload(vllm_config)
+                or (has_engram and not engram_cpu_offload(vllm_config))
             ):
                 raise NotImplementedError(
                     "V4.1 TPU DP requires TP1, EP and Engram CPU offload"
                 )
-            engram_dp_size = get_engram_dp_size()
-            if engram_dp_size <= 1 or parallel.data_parallel_size % engram_dp_size != 0:
-                raise NotImplementedError(
-                    "V4.1 TPU DP requires node-local Engram groups with size > 1 "
-                    "dividing the global DP size; refusing per-rank host tables"
+            if has_engram:
+                engram_dp_size = get_engram_dp_size()
+                if engram_dp_size <= 1 or parallel.data_parallel_size % engram_dp_size != 0:
+                    raise NotImplementedError(
+                        "V4.1 TPU DP requires node-local Engram groups with size > 1 "
+                        "dividing the global DP size; refusing per-rank host tables"
+                    )
+                logger.info_once(
+                    "V4.1 TPU Engram: node-local DP size=%d, global DP size=%d",
+                    engram_dp_size,
+                    parallel.data_parallel_size,
                 )
-            logger.info_once(
-                "V4.1 TPU Engram: node-local DP size=%d, global DP size=%d",
-                engram_dp_size,
-                parallel.data_parallel_size,
-            )
         spec_cfg = getattr(vllm_config, "speculative_config", None)
         if spec_cfg is not None and getattr(spec_cfg, "method", None) not in (
             "dspark",
