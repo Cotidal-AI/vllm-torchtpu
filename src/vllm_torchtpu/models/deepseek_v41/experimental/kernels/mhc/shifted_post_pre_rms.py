@@ -117,7 +117,10 @@ def shifted_post_pre_rms(
     width = m * d
     parts = 3
     info = pltpu.get_tpu_info()
-    assert info.chip_version == pltpu.ChipVersion.TPU_7X, "Requires TPU7x"
+    assert info.chip_version in (
+        pltpu.ChipVersion.TPU_7X,
+        pltpu.ChipVersion.TPU_V6E,
+    ), f"Requires TPU6e or TPU7x, got {info.chip_version}"
     mixes = m * (m + 2)
     assert is_supported_shape(t, m, d)
     gate_tokens = (t + 127) // 128 * 128

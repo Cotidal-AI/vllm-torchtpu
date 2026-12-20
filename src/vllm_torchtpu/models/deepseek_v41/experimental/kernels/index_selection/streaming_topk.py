@@ -278,17 +278,20 @@ def streaming_topk(
     candidate_bytes = score_bytes * capacity + id_bytes * id_capacity
     # A second candidate bank removes compaction's read/write alias. Keep the
     # ordered in-place path when the caller's capacity exhausts VMEM.
+    # Leave compiler scratch headroom on chips with smaller SC VMEM (e.g. v6e 256 KiB).
+    vmem_budget = (
+        int(info.vmem_capacity_bytes * 0.75)
+        if info.vmem_capacity_bytes < 512 * 1024
+        else info.vmem_capacity_bytes
+    )
     candidate_buffers = (
         2
-        if resident_bytes + candidate_bytes + score_bytes * block_size
-        <= info.vmem_capacity_bytes
+        if resident_bytes + candidate_bytes + score_bytes * block_size <= vmem_budget
         else 1
     )
     resident_bytes += (candidate_buffers - 1) * candidate_bytes
     buffers = (
-        2
-        if resident_bytes + 2 * score_bytes * block_size <= info.vmem_capacity_bytes
-        else 1
+        2 if resident_bytes + 2 * score_bytes * block_size <= vmem_budget else 1
     )
     mesh = plsc.VectorSubcoreMesh(
         core_axis_name="core",

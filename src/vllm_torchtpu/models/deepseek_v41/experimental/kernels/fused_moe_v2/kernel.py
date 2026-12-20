@@ -1240,19 +1240,43 @@ def _build_fused_ep_moe_kernel(
             """
             # Each widens one k-block: u32 [qb/8, N] -> fp4 [qb, N] -> fp8.
             packed_rows = rhs_qb // PACK4
+            has_native_fp4_unpack = pltpu.get_tpu_info().generation >= 7
+
+            def _widen_fp4_u32(u32_arr):
+                if has_native_fp4_unpack:
+                    return pltpu.bitcast(u32_arr, FP4).astype(FP8)
+                # TPU v6e Mosaic does not lower `tpu.unpack_subelements` on
+                # f4E2M1FN, so bitcast u32 [P, N] -> u8 [4*P, N] (2 nibbles per
+                # byte), convert each nibble to an e4m3fn byte, pack pairs into
+                # u16 [4*P, N], and bitcast to fp8 [8*P, N] with zero reshapes.
+                u8 = pltpu.bitcast(u32_arr, jnp.uint8).astype(jnp.uint32)
+
+                def _nib_to_e4m3(nib):
+                    sign = (nib & jnp.uint32(8)) << jnp.uint32(4)
+                    mag = nib & jnp.uint32(7)
+                    e4m3_mag = jnp.where(
+                        mag >= jnp.uint32(2),
+                        (mag + jnp.uint32(12)) << jnp.uint32(2),
+                        mag * jnp.uint32(0x30),
+                    )
+                    return sign | e4m3_mag
+
+                b0 = _nib_to_e4m3(u8 & jnp.uint32(0xF))
+                b1 = _nib_to_e4m3(u8 >> jnp.uint32(4))
+                u16 = (b0 | (b1 << jnp.uint32(8))).astype(jnp.uint16)
+                return pltpu.bitcast(u16, FP8)
 
             def w1_block(b, n_start, n_end):
                 # N.B. b is the contraction-block index.
                 if wait_slab is not None and n_start == 0:
                     wait_slab(w1_copy, b)
-                block = pltpu.bitcast(
+                block = _widen_fp4_u32(
                     w1_vm[
                         slot,
                         pl.ds(b * packed_rows, packed_rows),
                         pl.ds(n_start, n_end - n_start),
-                    ],
-                    FP4,
-                ).astype(FP8)
+                    ]
+                )
                 # slab_retired starts the next expert's gate/up DMA into the
                 # same VMEM slot. That is only safe after the last read of
                 # the current slab.
@@ -1270,14 +1294,13 @@ def _build_fused_ep_moe_kernel(
                     raise ValueError("FP4 block rows must be positive and pack-aligned")
                 if wait_slab is not None and n_start == 0:
                     wait_slab(w2_copy, b)
-                return pltpu.bitcast(
+                return _widen_fp4_u32(
                     w2_vm[
                         slot,
                         pl.ds(b * packed_rows, active_rows // PACK4),
                         pl.ds(n_start, n_end - n_start),
-                    ],
-                    FP4,
-                ).astype(FP8)
+                    ]
+                )
 
             return w1_block, w2_block
 

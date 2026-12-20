@@ -61,6 +61,7 @@ def _kernel(
     groups, queries, keys = mask_ref.shape
     rows = pl.cdiv(query_tile * heads, 16) * 16
     tiles = total_queries // query_tile
+    use_dot = interpret or (pltpu.get_tpu_info().num_accumulators or 0) == 0
 
     def compute(*accumulators):
         def permute(x, *, inverse):
@@ -74,7 +75,7 @@ def _kernel(
             matrix = (order[:, None] == jnp.arange(512)[None, :]).astype(x.dtype)
             if not inverse:
                 matrix = matrix.T
-            if interpret:
+            if use_dot:
                 return jnp.dot(x, matrix, preferred_element_type=jnp.float32).astype(
                     x.dtype
                 )
@@ -138,7 +139,7 @@ def _kernel(
                 pltpu.matmul_acc_lhs(accumulators[i % 2], q[:, ks], 0)
 
         def pop_qk(i):
-            if interpret:
+            if use_dot:
                 return jnp.dot(
                     query(i), get_kv(i).T, preferred_element_type=jnp.float32
                 )
@@ -151,7 +152,7 @@ def _kernel(
                 pltpu.matmul_acc_lhs(accumulators[mxu * 4 + 2 + i % 2], p, 0)
 
         def pop_pv(i, p):
-            if interpret:
+            if use_dot:
                 return jnp.dot(p, get_kv(i), preferred_element_type=jnp.float32)
             return jnp.concatenate(
                 [
@@ -172,7 +173,7 @@ def _kernel(
                 query_tile, heads, dim
             )
 
-        if not interpret:
+        if not use_dot:
             launch_qk(0)
         previous_p = jnp.zeros((rows, 256), q_ref.dtype)
         previous_den = jnp.ones((query_tile, heads), jnp.float32)
@@ -180,7 +181,7 @@ def _kernel(
             scores = pop_qk(i)[: query_tile * heads, :keys].reshape(
                 query_tile, heads, keys
             )
-            if not interpret and i + 1 < tiles:
+            if not use_dot and i + 1 < tiles:
                 launch_qk(i + 1)
             scores = jnp.where(
                 mask_ref[i, :, :][:, None, :]
@@ -199,14 +200,14 @@ def _kernel(
                 probabilities.reshape(query_tile * heads, keys),
                 ((0, rows - query_tile * heads), (0, 256 - keys)),
             ).astype(q_ref.dtype)
-            if not interpret:
+            if not use_dot:
                 launch_pv(i, p)
             if i:
                 store(i - 1, previous_p, previous_den)
             previous_p, previous_den = p, denominator
         store(tiles - 1, previous_p, previous_den)
 
-    if interpret:
+    if use_dot:
         compute()
     else:
         pl.run_scoped(

@@ -330,6 +330,15 @@ def _csa2_kernel_impl(
         )
         swa_work[work_bank] = values
 
+    # On TPU v6e (num_accumulators == 0), Pallas ACC memory space is unavailable;
+    # fall back to plain jnp.dot accumulated in VMEM refs.
+    use_acc = (pltpu.get_tpu_info().num_accumulators or 0) > 0
+
+    def pop_acc(mxu, slot):
+        if use_acc:
+            return pltpu.matmul_pop(accumulators[mxu][slot])[:heads]
+        return accumulators[mxu, slot, :heads, :]
+
     def finish(tile, bank):
         """Drain pending PV, apply inverse RoPE, and mask padded rows."""
         tile = safe_tile(tile)
@@ -342,10 +351,7 @@ def _csa2_kernel_impl(
         # Drain every PV result to VMEM before any of its vector work.
         for i in range(bq):
             pv_raw[i] = jnp.concatenate(
-                [
-                    pltpu.matmul_pop(accumulators[mxu][bq + i])[:heads]
-                    for mxu in range(2)
-                ],
+                [pop_acc(mxu, bq + i) for mxu in range(2)],
                 axis=1,
             )
         for i in range(bq):
@@ -428,6 +434,9 @@ def _csa2_kernel_impl(
                     prepare(tile + 1, (sb + 1) & 3, 1 - bank)
 
         def preload_next(mxu):
+            if not use_acc:
+                return
+
             def push():
                 pltpu.matmul_push_rhs(
                     (swa_work[1 - bank])[:, pl.ds(mxu * 256, 256)],
@@ -447,6 +456,16 @@ def _csa2_kernel_impl(
         def swa_qk_compute(first, size):
             for mxu in range(2):
                 ks = pl.ds(mxu * 256, 256)
+                if not use_acc:
+                    rhs = swa_ref[:, ks].T
+                    for r in range(size):
+                        lhs = jnp.pad(
+                            q_ref[first + r, :, ks], ((0, mxu_heads - heads), (0, 0))
+                        )
+                        accumulators[mxu, r] = jnp.dot(
+                            lhs, rhs, preferred_element_type=jnp.float32
+                        )
+                    continue
                 if first_tile:
                     pltpu.matmul_push_rhs(swa_ref[:, ks], 0, mxu, transpose=True)
                 for r in range(size):
@@ -461,9 +480,7 @@ def _csa2_kernel_impl(
 
         def swa_qk_pop(first, size):
             for r in range(size):
-                halves = [
-                    pltpu.matmul_pop(accumulators[mxu][r])[:heads] for mxu in range(2)
-                ]
+                halves = [pop_acc(mxu, r) for mxu in range(2)]
                 if non_causal:
                     start, end = left, right
                 else:
@@ -504,6 +521,23 @@ def _csa2_kernel_impl(
 
         def main_qk_compute(indices):
             tiles = [(r, i, block) for r, i in enumerate(indices) for block in range(2)]
+            if not use_acc:
+                for r, i, block in tiles:
+                    ks = pl.ds(block * 256, 256)
+                    for mxu in range(2):
+                        ns = pl.ds(mxu * 256, 256)
+                        lhs = jnp.pad(
+                            q_ref[i, :, ks], ((0, mxu_heads - heads), (0, 0))
+                        )
+                        prod = jnp.dot(
+                            lhs,
+                            main_kv_ref[i, ns, ks].T,
+                            preferred_element_type=jnp.float32,
+                        )
+                        accumulators[mxu, r] = (
+                            prod if block == 0 else accumulators[mxu, r] + prod
+                        )
+                return
 
             def push(tile_index):
                 r, i, block = tiles[tile_index]
@@ -559,6 +593,24 @@ def _csa2_kernel_impl(
 
         def fused_pv(indices):
             tiles = [(r, i, block) for r, i in enumerate(indices) for block in range(2)]
+            if not use_acc:
+                for r, i, block in tiles:
+                    ks = pl.ds(block * 256, 256)
+                    for mxu in range(2):
+                        ns = pl.ds(mxu * 256, 256)
+                        lhs = jnp.pad(
+                            main_p_ref[i, :, ks], ((0, mxu_heads - heads), (0, 0))
+                        )
+                        prod = jnp.dot(
+                            lhs,
+                            main_kv_ref[i, ks, ns],
+                            preferred_element_type=jnp.float32,
+                        )
+                        accumulators[mxu, bq + r] = (
+                            prod if block == 0 else accumulators[mxu, bq + r] + prod
+                        )
+                swa_pv(indices)
+                return
 
             def push(tile_index):
                 r, i, block = tiles[tile_index]
@@ -587,6 +639,16 @@ def _csa2_kernel_impl(
             swa_pv(indices)
 
         def swa_pv(indices):
+            if not use_acc:
+                for mxu in range(2):
+                    rhs = swa_ref[:, pl.ds(mxu * 256, 256)]
+                    for r, i in enumerate(indices):
+                        lhs = jnp.pad(swa_p_ref[i], ((0, mxu_heads - heads), (0, 0)))
+                        prod = jnp.dot(lhs, rhs, preferred_element_type=jnp.float32)
+                        accumulators[mxu, bq + r] = (
+                            accumulators[mxu, bq + r] + prod if has_main else prod
+                        )
+                return
             for mxu in range(2):
                 pltpu.matmul_push_rhs(swa_ref[:, pl.ds(mxu * 256, 256)], 0, mxu)
                 for r, i in enumerate(indices):
@@ -630,7 +692,7 @@ def _csa2_kernel_impl(
         main_qk_compute(indices)
         for r, i in enumerate(indices):
             logits = jnp.concatenate(
-                [pltpu.matmul_pop(accumulators[mxu][r])[:heads] for mxu in range(2)],
+                [pop_acc(mxu, r) for mxu in range(2)],
                 axis=1,
             )
             softmax((i,), (logits,))
@@ -766,16 +828,23 @@ def _csa2_kernel(
     bq, heads = q_buf.shape[1], q_hbm.shape[1]
     batch, tokens = pages_ref.shape[1], positions_ref.shape[0]
     mxu_heads = pl.cdiv(heads, 16) * 16
-    accumulators = tuple(
-        tuple(
-            jax.empty_ref(
-                jax.ShapeDtypeStruct((mxu_heads, 256), jnp.float32),
-                memory_space=pltpu.ACC(mxu),
+    use_acc = (pltpu.get_tpu_info().num_accumulators or 0) > 0
+    if use_acc:
+        accumulators = tuple(
+            tuple(
+                jax.empty_ref(
+                    jax.ShapeDtypeStruct((mxu_heads, 256), jnp.float32),
+                    memory_space=pltpu.ACC(mxu),
+                )
+                for _ in range(2 * bq)
             )
-            for _ in range(2 * bq)
+            for mxu in range(2)
         )
-        for mxu in range(2)
-    )
+    else:
+        accumulators = jax.empty_ref(
+            jax.ShapeDtypeStruct((2, 2 * bq, mxu_heads, 256), jnp.float32),
+            memory_space=pltpu.VMEM,
+        )
 
     def run(uniform):
         _csa2_kernel_impl(
@@ -822,14 +891,13 @@ def _check_tpu7x(func_name: str) -> pltpu.TpuInfo:
         )
     tpu_info = pltpu.get_tpu_info()
     if (
-        tpu_info.generation != 7
+        tpu_info.generation < 6
         or tpu_info.num_lanes != 128
         or tpu_info.num_sublanes != 8
         or tpu_info.mxu_column_size != 256
-        or tpu_info.num_accumulators is None
     ):
         raise RuntimeError(
-            f"{func_name} requires TPU7x (8x128 lanes, 256-col MXU with ACC), got "
+            f"{func_name} requires TPU6e+ (8x128 lanes, 256-col MXU), got "
             f"generation={tpu_info.generation}, num_lanes={tpu_info.num_lanes}, "
             f"num_sublanes={tpu_info.num_sublanes}, "
             f"mxu_column_size={tpu_info.mxu_column_size}."
@@ -972,8 +1040,10 @@ def csa2(
         if out is not None and kv_out is not None:
             return out, kv_out
         return jnp.zeros_like(q)
-    assert tpu_info.num_accumulators is not None
-    bq = min(bq, tokens, tpu_info.num_accumulators // (pl.cdiv(heads, 16) * 4))
+    if (tpu_info.num_accumulators or 0) > 0:
+        bq = min(bq, tokens, tpu_info.num_accumulators // (pl.cdiv(heads, 16) * 4))
+    else:
+        bq = min(bq, tokens)
     fixed_tiles = batch == 1 and tokens % bq == 0
     tile_capacity = (
         tokens // bq if fixed_tiles else min(tokens, pl.cdiv(tokens, bq) + batch)
