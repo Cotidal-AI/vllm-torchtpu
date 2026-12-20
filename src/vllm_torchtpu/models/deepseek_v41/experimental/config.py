@@ -82,7 +82,9 @@ class DeepseekV41Config:
 
 def verify_and_update_config(config: "VllmConfig") -> None:
     policy = DeepseekV41Config.from_vllm_config(config)
-    if config.engram_config is None:
+    if config.engram_config is None and getattr(
+        config.model_config.hf_text_config, "engram_layer_ids", ()
+    ):
         from vllm.config import EngramConfig
 
         config.engram_config = EngramConfig(cpu_offload=False)
