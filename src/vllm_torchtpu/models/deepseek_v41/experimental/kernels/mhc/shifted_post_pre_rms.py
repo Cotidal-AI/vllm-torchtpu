@@ -58,6 +58,13 @@ def is_supported_shape(t: int, m: int, d: int) -> bool:
     return t > 0 and t % 16 == 0 and m == 4 and d == 5120
 
 
+def is_supported_chip() -> bool:
+    """The kernel's tiling and VMEM budget are TPU7x's; other chips use the JAX path."""
+    if jax.default_backend() != "tpu":
+        return False
+    return pltpu.get_tpu_info().chip_version == pltpu.ChipVersion.TPU_7X
+
+
 def _token_tile(t: int) -> int:
     """Tokens per pipelined tile: 32-token mix groups, else 16 (T % 32 != 0)."""
     for tile in (128, 96, 32, 80, 48, 16):

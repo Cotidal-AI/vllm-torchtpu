@@ -392,9 +392,17 @@ def _topk_kernel(
     )
 
 
+def _supports_sparse_core() -> bool:
+    """The kernel assumes `LANES`-wide SparseCore vectors; TPU v6e has 8 lanes."""
+    if jax.default_backend() != "tpu":
+        return True  # Tracing off TPU (tests) keeps the kernel path.
+    sc = pltpu.get_tpu_info().sparse_core
+    return sc is not None and sc.num_lanes == LANES
+
+
 def supports_topk_width(k: int) -> bool:
-    """Whether the direct selector supports this output width."""
-    return 0 < k <= 4096 and k % LANES == 0
+    """Whether the direct selector supports this output width on this chip."""
+    return 0 < k <= 4096 and k % LANES == 0 and _supports_sparse_core()
 
 
 def _sc_topk_direct(

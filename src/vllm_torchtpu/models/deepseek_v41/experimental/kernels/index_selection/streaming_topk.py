@@ -42,6 +42,8 @@ from vllm_torchtpu.models.deepseek_v41.experimental.kernels.index_selection.tune
 # independently of TensorCore/SparseCore lane counts.
 RADIX_BITS = jnp.iinfo(jnp.uint8).bits
 RADIX_BUCKETS = 1 << RADIX_BITS
+# SparseCore vector width the scratch plan was sized for (TPU7x).
+_TUNED_SC_LANES = 16
 RADIX_MASK = RADIX_BUCKETS - 1
 FP32_BITS = jnp.finfo(jnp.float32).bits
 FP32_SIGN_BIT = 1 << (FP32_BITS - 1)
@@ -123,6 +125,8 @@ def is_supported(
         value <= 0 or value % sc.num_lanes
         for value in (k, block_size, reconstruct_threshold)
     ):
+        return False
+    if sc.num_lanes != _TUNED_SC_LANES:
         return False
     mapping_width = pl.cdiv(logical_block_count, info.num_lanes) * info.num_lanes
     sizes = _buffer_sizes(

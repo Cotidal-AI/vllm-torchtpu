@@ -59,8 +59,10 @@ def _post_pre_rms_jax(
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     tokens, mult = pre.shape
     dim = flat.shape[1] // mult
-    if not shifted_post_pre_rms.is_supported_shape(tokens, mult, dim) or (
-        tokens % 32 and not _OPTIONS["TPU_DEEPSEEK_V41_MHC_SHIFTED_T16"]
+    if (
+        not shifted_post_pre_rms.is_supported_chip()
+        or not shifted_post_pre_rms.is_supported_shape(tokens, mult, dim)
+        or (tokens % 32 and not _OPTIONS["TPU_DEEPSEEK_V41_MHC_SHIFTED_T16"])
     ):
         from ..common.mhc import delayed_post_pre_flat_jax
 
