@@ -2120,10 +2120,10 @@ def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
     if vllm_config.model_config is None:
         return
     model_type = vllm_config.model_config.hf_text_config.model_type
-    if model_type != "gemma4_text":
+    if model_type not in ("gemma4_text", "qwen3_5_text"):
         logger.warning_once(
             "tpu_dense_sequence_parallel has no effect on model_type=%s "
-            "(only gemma4_text is supported).",
+            "(only gemma4_text and qwen3_5_text are supported).",
             model_type,
         )
         return
@@ -2154,15 +2154,14 @@ def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
         raise NotImplementedError(
             "tpu_dense_sequence_parallel does not support LoRA adapters."
         )
+    allowed_spec = ("ngram", "mtp") if model_type == "qwen3_5_text" else ("ngram",)
     if (
         vllm_config.speculative_config is not None
-        and vllm_config.speculative_config.method != "ngram"
+        and vllm_config.speculative_config.method not in allowed_spec
     ):
         raise NotImplementedError(
             "tpu_dense_sequence_parallel does not support speculative "
-            f"method {vllm_config.speculative_config.method!r} (only 'ngram', "
-            "which uses no draft model or auxiliary hidden states, is "
-            "compatible)."
+            f"method {vllm_config.speculative_config.method!r} for {model_type}."
         )
 
 

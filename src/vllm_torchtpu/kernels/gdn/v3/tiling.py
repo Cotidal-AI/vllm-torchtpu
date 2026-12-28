@@ -172,8 +172,16 @@ def get_declared_vmem_bytes(spec: VmemTileSpec) -> int:
     )
 
 
-def decode_tile_target(num_seqs: int, n_v: int) -> int:
-    """Returns the largest candidate T with T^2 * n_v <= K * num_seqs, else 1."""
+def decode_tile_target(num_seqs: int, n_v: int, window_size: int = 1) -> int:
+    """Returns the optimal decode sequence tile size balancing step overhead vs DMA tail.
+
+    Under speculative verify windows (`window_size >= 3`), each sequence already
+    transfers `n_v * (1 + window_size)` recurrent head states (e.g. 120 head
+    transfers/seq for Qwen3.5/3.8 at TP=2 K=3), so `T = 1` minimizes the
+    unoverlapped first-fetch/last-store pipeline tail.
+    """
+    if window_size >= 3 and n_v * (1 + window_size) >= 64:
+        return 1
     budget = _DECODE_STEP_COST_IN_HEAD_TRANSFERS * num_seqs
     return next((t for t in DECODE_TILE_SIZES if t * t * n_v <= budget), 1)
 
@@ -489,7 +497,10 @@ def get_tile_sizes(
             attention_mode=attention_mode,
             num_sublanes=num_sublanes,
         )
-        decode_tile_size = min(decode_tile_target(active_num_seqs, n_v), vmem_fit)
+        decode_tile_size = min(
+            decode_tile_target(active_num_seqs, n_v, window_size=window_size),
+            vmem_fit,
+        )
 
     if mixed_tile_size is None or mixed_tile_size <= 0:
         # Size C from the token bucket: a static (B, N, W) shape cannot tell a

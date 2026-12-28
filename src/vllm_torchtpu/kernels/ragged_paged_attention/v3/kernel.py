@@ -1584,9 +1584,35 @@ def get_default_block_sizes(
         case 7:
             if case == RpaCase.DECODE:
                 bq_sz = 1
-                bkv_sz = min(min_bkv_sz_to_peak, max_kv)
                 bq_csz = 1
-                bkv_csz = min(min_bkv_sz_to_peak, max_kv)
+                if page_size >= 512:
+                    # Unified hybrid-model KV pools use large page sizes (e.g.
+                    # 896-1600). Cap decode bkv_csz at ~2K and prefetch 3x
+                    # compute blocks to avoid ~17K-wide softmaxes on short ctx.
+                    bkv_csz_cap = max(page_size, (2048 // page_size) * page_size)
+                    bkv_csz = min(min_bkv_sz_to_peak, bkv_csz_cap, max_kv)
+                    bkv_sz = min(min_bkv_sz_to_peak, max(bkv_csz, 3 * bkv_csz), max_kv)
+                else:
+                    bkv_sz = min(min_bkv_sz_to_peak, max_kv)
+                    bkv_csz = min(min_bkv_sz_to_peak, max_kv)
+            elif case == RpaCase.MIXED and page_size >= 512:
+                # Unified hybrid pools (page_size >= 512) run speculative verify
+                # (q_len=2..4) either alone (T < 1024) or mixed alongside a
+                # prefill chunk (T >= 1024). Stock prefill-sized bq=128..256
+                # wastes 32-64x softmax compute on every active decode sequence
+                # in mixed batches; scale bq smoothly by token bucket instead.
+                if max_num_tokens < 1024:
+                    bq = min(4, max_q)
+                elif max_num_tokens <= 2048:
+                    bq = min(16, max_q)
+                elif max_num_tokens <= 4096:
+                    bq = min(32, max_q)
+                else:
+                    bq = min(64, max_q)
+                bq_sz = bq
+                bq_csz = bq
+                bkv_sz = min(max(page_size, (2048 // page_size) * page_size), max_kv)
+                bkv_csz = min(page_size, max_kv)
             else:
                 bq_sz = min(2048 // num_q_heads_per_kv_head, max_q // 2)
                 bkv_sz = min(2048, max_kv)

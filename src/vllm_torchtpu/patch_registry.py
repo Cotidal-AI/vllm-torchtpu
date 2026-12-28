@@ -219,6 +219,12 @@ PATCHES = (
         vllm_config=True,
     ),
     Patch(
+        "vllm_torchtpu.models.vllm.qwen3_5_patch:maybe_patch_qwen3_5_dense_sequence_parallel",
+        ("platform_activation", "model_load"),
+        model_config=True,
+        vllm_config=True,
+    ),
+    Patch(
         "vllm_torchtpu.models.bailing_moe_v3.patch:maybe_patch_bailing_moe_v3",
         ("platform_activation", "model_load"),
         model_config=True,

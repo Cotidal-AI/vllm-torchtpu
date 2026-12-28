@@ -523,3 +523,129 @@ def normalize_draft_config(hf_config) -> dict:
             dflash_config["target_layer_ids"] = resolved
     hf_config.dflash_config = dflash_config
     return dflash_config
+
+
+class _Fp8DraftLMHeadMethod:
+    """Per-channel FP8 W8A8 linear method for MTP draft-only lm_head."""
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        from vllm_torchtpu.layers.adapter.linear_common import quantized_matmul
+
+        out = quantized_matmul(
+            x,
+            layer.weight,  # type: ignore[arg-type]
+            layer.weight_scale,  # type: ignore[arg-type]
+            w8a16_max_rows=0,
+        )
+        if bias is not None:
+            out = out + bias
+        return out
+
+
+class _Fp8DraftLMHead(torch.nn.Module):
+    """Draft-only per-channel FP8 W8A8 copy of a shared ParallelLMHead."""
+
+    def __init__(self, src_head: torch.nn.Module) -> None:
+        super().__init__()
+        self.tp_size = src_head.tp_size
+        self.shard_indices = src_head.shard_indices
+        self.org_vocab_size = getattr(src_head, "org_vocab_size", None)
+        self.num_embeddings = getattr(src_head, "num_embeddings", None)
+        self.num_embeddings_per_partition = getattr(
+            src_head, "num_embeddings_per_partition", None
+        )
+        self.embedding_dim = getattr(src_head, "embedding_dim", None)
+        self.bias = getattr(src_head, "bias", None)
+        self.quant_method = _Fp8DraftLMHeadMethod()
+
+        with torch.no_grad():
+            w_src = src_head.weight.detach()  # type: ignore[union-attr]
+            v_shard, _ = w_src.shape
+            fp8_max = float(torch.finfo(torch.float8_e4m3fn).max)
+            chunk_rows = 32768
+            w_q_chunks: list[torch.Tensor] = []
+            scale_chunks: list[torch.Tensor] = []
+            for start in range(0, v_shard, chunk_rows):
+                w_f32 = w_src[start : start + chunk_rows].float()
+                scale_c = (w_f32.abs().amax(dim=-1) / fp8_max).clamp(min=1e-12)
+                w_q_c = (
+                    (w_f32 / scale_c.unsqueeze(-1))
+                    .clamp(-fp8_max, fp8_max)
+                    .to(torch.float8_e4m3fn)
+                )
+                w_q_chunks.append(w_q_c)
+                scale_chunks.append(scale_c)
+            w_q = torch.cat(w_q_chunks, dim=0)
+            scale = torch.cat(scale_chunks, dim=0)
+            w_q_kn = w_q.transpose(0, 1).contiguous()
+            del w_q, w_q_chunks, scale_chunks
+
+        self.weight = torch.nn.Parameter(w_q_kn, requires_grad=False)
+        self.weight_scale = torch.nn.Parameter(scale, requires_grad=False)
+
+
+def maybe_quantize_draft_lm_head_fp8(draft_model: torch.nn.Module) -> bool:
+    """Optionally replace only the draft model's BF16 lm_head with FP8 W8A8."""
+    from vllm_torchtpu import envs
+
+    if not envs.TPU_MTP_FP8_LM_HEAD:
+        return False
+
+    owner: torch.nn.Module | None = None
+    if hasattr(draft_model, "lm_head") and draft_model.lm_head is not None:
+        owner = draft_model
+    elif (
+        hasattr(draft_model, "model")
+        and hasattr(draft_model.model, "lm_head")
+        and draft_model.model.lm_head is not None
+    ):
+        owner = draft_model.model
+
+    if owner is None:
+        return False
+
+    head = owner.lm_head
+    if isinstance(head, _Fp8DraftLMHead):
+        return True
+    weight = getattr(head, "weight", None)
+    if (
+        not isinstance(weight, torch.Tensor)
+        or weight.ndim != 2
+        or weight.dtype not in (torch.bfloat16, torch.float16)
+        or not hasattr(head, "shard_indices")
+        or not hasattr(head, "tp_size")
+    ):
+        return False
+
+    fp8_head = _Fp8DraftLMHead(head)
+    owner.lm_head = fp8_head
+    logger.info(
+        "Quantized draft-only lm_head to per-channel FP8 W8A8 "
+        "(shape=%s -> %s, target lm_head untouched).",
+        tuple(weight.shape),
+        tuple(fp8_head.weight.shape),
+    )
+    return True
+
+
+def draft_greedy_top_tokens(
+    draft_model: torch.nn.Module, hidden: torch.Tensor
+) -> torch.Tensor:
+    """Greedy argmax token ids [rows] int32 using sharded local argmax when available."""
+    processor = getattr(draft_model, "logits_processor", None)
+    head = getattr(draft_model, "lm_head", None)
+    if (
+        processor is not None
+        and head is not None
+        and hasattr(type(processor), "get_top_tokens")
+        and hasattr(head, "shard_indices")
+        and getattr(processor, "scale", 1.0) > 0.0
+    ):
+        bias = getattr(head, "bias", None)
+        return processor.get_top_tokens(head, hidden, bias).to(torch.int32)
+    return draft_model.compute_logits(hidden).argmax(dim=-1).to(torch.int32)

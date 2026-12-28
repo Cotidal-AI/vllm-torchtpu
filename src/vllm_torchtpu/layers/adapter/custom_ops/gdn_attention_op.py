@@ -1045,7 +1045,12 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         )
 
     def _apply_output_projection(
-        self, core_attn_out: torch.Tensor, z: torch.Tensor, num_tokens: int
+        self,
+        core_attn_out: torch.Tensor,
+        z: torch.Tensor,
+        num_tokens: int,
+        *,
+        reduce_output: bool = True,
     ) -> torch.Tensor:
         local_num_v_heads = self.num_v_heads // self.tp_size
         core_attn_out = core_attn_out.view(
@@ -1053,6 +1058,9 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         )
         core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
+        if not reduce_output:
+            assert self.out_proj.quant_method is not None
+            return self.out_proj.quant_method.apply(self.out_proj, core_attn_out, None)
         output, _ = self.out_proj(core_attn_out)
         return output
 
@@ -1156,6 +1164,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         z: torch.Tensor,
         b: torch.Tensor,
         a: torch.Tensor,
+        *,
+        reduce_output: bool = True,
     ) -> torch.Tensor:
         """Parts 2 and 3, given _project_inputs' outputs."""
         num_tokens = mixed_qkv.size(0)
@@ -1300,4 +1310,6 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         # ============================================================
         # Part 3: Output Projection
         # ============================================================
-        return self._apply_output_projection(core_attn_out, z, num_tokens)
+        return self._apply_output_projection(
+            core_attn_out, z, num_tokens, reduce_output=reduce_output
+        )

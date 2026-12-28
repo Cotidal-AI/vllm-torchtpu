@@ -296,3 +296,302 @@ def maybe_patch_qwen3_5_attn_moe_overlap(
         Qwen3_5Model.forward = _overlap_model_forward
     logger.info("Applied TPU patch: Qwen3.5 MoE attention-to-MoE collective overlap.")
     return None
+
+
+# ---------------------------------------------------------------------------
+# Dense Qwen3.5 (`qwen3_5_text`) Sequence Parallelism
+# ---------------------------------------------------------------------------
+_orig_dense_layer_init = Qwen3_5DecoderLayer.__init__
+_orig_dense_layer_forward = Qwen3_5DecoderLayer.forward
+_orig_dense_model_load_weights = Qwen3_5Model.load_weights
+
+
+def _configure_dense_sp_layer(
+    layer: Qwen3_5DecoderLayer,
+    *,
+    num_hidden_layers: int,
+    prefix: str,
+) -> None:
+    from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
+
+    # Skip MTP draft layers (they run at small token counts T <= 128).
+    if "mtp." in prefix or prefix.startswith("mtp"):
+        layer._tpu_dense_sp_enabled = False
+        return
+
+    tp_size = layer.mlp.down_proj.tp_size
+    if tp_size <= 1:
+        raise ValueError("tpu_dense_sequence_parallel requires TP > 1")
+
+    if layer.layer_type == "full_attention":
+        attn_out_proj = layer.self_attn.o_proj
+        dense_sequence_parallel.validate_fp8_linear_for_sp(layer.self_attn.qkv_proj)
+    elif layer.layer_type == "linear_attention":
+        attn_out_proj = layer.linear_attn.out_proj
+        if hasattr(layer.linear_attn, "in_proj_qkvz"):
+            dense_sequence_parallel.validate_fp8_linear_for_sp(
+                layer.linear_attn.in_proj_qkvz
+            )
+        else:
+            raise NotImplementedError(
+                f"{prefix}: Qwen3.5 dense SP requires fused in_proj_qkvz"
+            )
+    else:
+        raise NotImplementedError(f"{prefix}: unsupported layer_type={layer.layer_type}")
+
+    for proj in (attn_out_proj, layer.mlp.down_proj):
+        if proj.bias is not None:
+            raise NotImplementedError(
+                f"{prefix}: tpu_dense_sequence_parallel requires bias-free row-parallel projections"
+            )
+        if not proj.input_is_parallel or proj.quant_method is None:
+            raise NotImplementedError(
+                f"{prefix}: tpu_dense_sequence_parallel requires row-parallel projections"
+            )
+
+    dense_sequence_parallel.validate_fp8_linear_for_sp(layer.mlp.gate_up_proj)
+    fp8_linear_op.register_fp8_linear_ops()
+
+    tp_rank_val = layer.mlp.down_proj.tp_rank
+    dev = layer.input_layernorm.weight.device
+    if layer.layer_idx == 0 or layer.layer_type == "linear_attention":
+        layer.register_buffer(
+            "_tpu_sp_tp_rank",
+            torch.tensor([tp_rank_val], dtype=torch.int32, device=dev),
+            persistent=False,
+        )
+
+    if layer.layer_type == "linear_attention":
+        # Allocate replicated BF16 in_proj_ba weight [total_ba_out, hidden]
+        # (only ~960 KB/layer); populated once via all-gather at end of load_weights.
+        w_ba = layer.linear_attn.in_proj_ba.weight
+        full_ba = torch.empty(
+            (w_ba.shape[0] * tp_size, w_ba.shape[1]),
+            dtype=w_ba.dtype,
+            device=w_ba.device,
+        )
+        layer.linear_attn._tpu_sp_ba_weight = torch.nn.Parameter(
+            full_ba, requires_grad=False
+        )
+
+    layer._tpu_dense_sp_enabled = True
+    layer._tpu_dense_sp_num_layers = num_hidden_layers
+
+
+def _patched_dense_layer_init(
+    self: Qwen3_5DecoderLayer,
+    vllm_config: VllmConfig,
+    layer_type: str,
+    prefix: str = "",
+) -> None:
+    _orig_dense_layer_init(self, vllm_config, layer_type=layer_type, prefix=prefix)
+    cfg = vllm_config.model_config.hf_text_config
+    _configure_dense_sp_layer(
+        self, num_hidden_layers=cfg.num_hidden_layers, prefix=prefix
+    )
+
+
+def _patched_dense_model_load_weights(self: Qwen3_5Model, weights: Any) -> set[str]:
+    from vllm.distributed import tensor_model_parallel_all_gather
+
+    loaded = _orig_dense_model_load_weights(self, weights)
+    replicated = 0
+    with torch.no_grad():
+        for layer in self.layers:
+            lin = getattr(layer, "linear_attn", None)
+            if lin is not None and hasattr(lin, "_tpu_sp_ba_weight"):
+                w_local = lin.in_proj_ba.weight.detach()
+                w_full = tensor_model_parallel_all_gather(w_local, dim=0)
+                lin._tpu_sp_ba_weight.data.copy_(w_full)
+                replicated += 1
+    if replicated:
+        logger.info(
+            "Qwen3.5 dense SP: replicated bit-exact BF16 in_proj_ba weights across %d GDN layers.",
+            replicated,
+        )
+    return loaded
+
+
+def _dense_sp_full_attn_partial(
+    attn: Any, positions: torch.Tensor, h_shard: torch.Tensor, num_tokens: int
+) -> torch.Tensor:
+    qkv = dense_sequence_parallel.quantize_all_gather_linear(
+        attn.qkv_proj, h_shard, num_tokens
+    )
+    q, k, v, gate = attn._project_qkv_gate(qkv, positions)
+    attn_output = attn.attn(q, k, v)
+    if gate is not None:
+        attn_output = attn_output * torch.sigmoid(gate)
+    assert attn.o_proj.quant_method is not None
+    return attn.o_proj.quant_method.apply(attn.o_proj, attn_output, None)
+
+
+def _dense_sp_gdn_partial(
+    lin: Any,
+    h_shard: torch.Tensor,
+    num_tokens: int,
+    tp_rank_buf: torch.Tensor,
+    tp_size: int,
+) -> torch.Tensor:
+    # 1-byte FP8 all-gather for the large [5120, 8192] in_proj_qkvz projection.
+    mixed_qkvz = dense_sequence_parallel.quantize_all_gather_linear(
+        lin.in_proj_qkvz, h_shard, num_tokens
+    )
+    # Bit-exact BF16 in_proj_ba on sharded tokens -> tiny [T, 96] (48 KB) all-gather!
+    ba_shard = torch.nn.functional.linear(h_shard, lin._tpu_sp_ba_weight)
+    ba_all = dense_sequence_parallel.all_gather_tokens(ba_shard, num_tokens)
+    ba = torch.index_select(
+        ba_all.reshape(num_tokens, tp_size, -1), 1, tp_rank_buf
+    ).squeeze(1)
+
+    qkv_size = lin.tp_head_geometry.local_conv_dim(lin.head_k_dim, lin.head_v_dim)
+    z_size = lin.value_dim // lin.tp_size
+    mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
+    z = z.reshape(z.size(0), -1, lin.head_v_dim)
+    b, a = ba.chunk(2, dim=-1)
+    b = b.contiguous()
+    a = a.contiguous()
+    return lin.forward_projected(mixed_qkv, z, b, a, reduce_output=False)
+
+
+def _dense_non_sp_gdn(
+    lin: Any,
+    hidden_states: torch.Tensor,
+    tp_rank_buf: torch.Tensor,
+    tp_size: int,
+) -> torch.Tensor:
+    # Keep the lifted parameter signature identical to `_dense_sp_gdn_partial`
+    # (uses `_tpu_sp_ba_weight` + `_tpu_sp_tp_rank` instead of `in_proj_ba.weight`)
+    # so Trace 1 (T < 256) and Trace 2 (T >= 256) share identical FX inputs.
+    mixed_qkvz, _ = lin.in_proj_qkvz(hidden_states)
+    w_ba_local = torch.index_select(
+        lin._tpu_sp_ba_weight.reshape(tp_size, -1, lin._tpu_sp_ba_weight.shape[1]),
+        0,
+        tp_rank_buf,
+    ).squeeze(0)
+    ba = torch.nn.functional.linear(hidden_states, w_ba_local)
+    qkv_size = lin.tp_head_geometry.local_conv_dim(lin.head_k_dim, lin.head_v_dim)
+    z_size = lin.value_dim // lin.tp_size
+    mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
+    z = z.reshape(z.size(0), -1, lin.head_v_dim)
+    b, a = ba.chunk(2, dim=-1)
+    b = b.contiguous()
+    a = a.contiguous()
+    return lin.forward_projected(mixed_qkv, z, b, a, reduce_output=True)
+
+
+def _dense_sp_forward(
+    self: Qwen3_5DecoderLayer,
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor | None,
+    positions: torch.Tensor,
+    **kwargs: Any,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if not getattr(self, "_tpu_dense_sp_enabled", False):
+        return _orig_dense_layer_forward(self, hidden_states, residual, positions, **kwargs)
+
+    num_tokens = positions.shape[-1]
+    tp_size = self.mlp.down_proj.tp_size
+    # On TP=2 (TPU v7x on-package ICI), SP wins +7-9% on prefill (T >= 1024)
+    # where collective bytes + RMSNorm/quant dominate, while decode buckets
+    # (T <= 768) are faster on a single all-reduce without 4-collective latency.
+    use_sp = (
+        dense_sequence_parallel.use_sequence_parallel(num_tokens, tp_size)
+        and num_tokens >= 1024
+    )
+    if not use_sp:
+        if self.layer_idx == 0:
+            hidden_states = dense_sequence_parallel.replicated_tokens(
+                hidden_states, num_tokens, self._tpu_sp_tp_rank
+            )
+        if self.layer_type != "linear_attention":
+            return _orig_dense_layer_forward(
+                self, hidden_states, residual, positions, **kwargs
+            )
+        if residual is None:
+            residual = hidden_states
+            h = self.input_layernorm(hidden_states)
+        else:
+            h, residual = self.input_layernorm(hidden_states, residual)
+        h = _dense_non_sp_gdn(self.linear_attn, h, self._tpu_sp_tp_rank, tp_size)
+        if self.layer_scale:
+            h = h * (self.attn_layer_scale.to(h.dtype)[0] + 1)
+        h, residual = self.post_attention_layernorm(h, residual)
+        h = self.mlp(h)
+        if self.layer_scale:
+            h = h * (self.ffn_layer_scale.to(h.dtype)[0] + 1)
+        return h, residual
+
+    if self.layer_idx == 0:
+        hidden_states = dense_sequence_parallel.slice_token_shard(
+            hidden_states, num_tokens, self._tpu_sp_tp_rank, tp_size
+        )
+
+    if residual is None:
+        residual = hidden_states
+        h_shard = self.input_layernorm(hidden_states)
+    else:
+        h_shard, residual = self.input_layernorm(hidden_states, residual)
+
+    if self.layer_type == "full_attention":
+        attn_partial = _dense_sp_full_attn_partial(
+            self.self_attn, positions, h_shard, num_tokens
+        )
+    else:
+        attn_partial = _dense_sp_gdn_partial(
+            self.linear_attn, h_shard, num_tokens, self._tpu_sp_tp_rank, tp_size
+        )
+
+    if self.layer_scale:
+        attn_partial = attn_partial * (
+            self.attn_layer_scale.to(attn_partial.dtype)[0] + 1
+        )
+
+    h_shard = tensor_model_parallel_reduce_scatter(attn_partial, 0)
+    h_shard, residual = self.post_attention_layernorm(h_shard, residual)
+
+    gate_up = dense_sequence_parallel.quantize_all_gather_linear(
+        self.mlp.gate_up_proj, h_shard, num_tokens
+    )
+    mlp_partial = self.mlp.down_proj.quant_method.apply(
+        self.mlp.down_proj, self.mlp.act_fn(gate_up), None
+    )
+    if self.layer_scale:
+        mlp_partial = mlp_partial * (self.ffn_layer_scale.to(mlp_partial.dtype)[0] + 1)
+    h_shard = tensor_model_parallel_reduce_scatter(mlp_partial, 0)
+
+    if self.layer_idx == self._tpu_dense_sp_num_layers - 1:
+        h_full = dense_sequence_parallel.all_gather_tokens(h_shard, num_tokens)
+        res_full = dense_sequence_parallel.all_gather_tokens(residual, num_tokens)
+        return h_full, res_full
+
+    return h_shard, residual
+
+
+def maybe_patch_qwen3_5_dense_sequence_parallel(
+    model_config: ModelConfig | None,
+    vllm_config: VllmConfig | None = None,
+) -> bool | None:
+    """Patches dense Qwen3.5 (`qwen3_5_text`) decoder layers when `tpu_dense_sequence_parallel` is on."""
+    from vllm.config import get_current_vllm_config_or_none
+    from vllm_torchtpu import additional_config_flags
+
+    if vllm_config is None:
+        vllm_config = get_current_vllm_config_or_none()
+    if not additional_config_flags.additional_config_bool(
+        vllm_config, additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY
+    ):
+        return False
+    if model_config is None:
+        return False
+    if model_config.hf_text_config.model_type != "qwen3_5_text":
+        return False
+    if not envs.TPU_GDN_QKVZ_KERNEL_LAYOUT:
+        raise ValueError(
+            "tpu_dense_sequence_parallel for qwen3_5_text requires TPU_GDN_QKVZ_KERNEL_LAYOUT=1"
+        )
+    Qwen3_5DecoderLayer.__init__ = _patched_dense_layer_init  # type: ignore[method-assign]
+    Qwen3_5DecoderLayer.forward = _dense_sp_forward  # type: ignore[method-assign]
+    Qwen3_5Model.load_weights = _patched_dense_model_load_weights  # type: ignore[method-assign]
+    logger.info("Applied TPU patch: Qwen3.5 dense sequence parallelism (FP8 AG + RS).")
+    return None
