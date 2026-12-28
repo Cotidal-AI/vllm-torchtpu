@@ -1776,7 +1776,7 @@ def _patch_vllm_compile_prefix_isolation() -> None:
     if getattr(original_init, "_tpu_compile_prefix_isolation_patch", False):
         return
 
-    counter = itertools.count()
+    class_counters: dict[str, itertools.count] = {}
 
     def patched_init(self, compile_prefix: str = "", is_encoder: bool = False) -> None:
         if not compile_prefix and not is_encoder:
@@ -1784,16 +1784,9 @@ def _patch_vllm_compile_prefix_isolation() -> None:
             if prefix:
                 compile_prefix = prefix
             else:
-                # No self.prefix: fall back to a counter. Stable within a
-                # process but not across restarts, so the cache won't persist.
-                compile_prefix = f"_tpu_instance_{next(counter)}"
-                logger.warning(
-                    "compile_prefix isolation: %s has no self.prefix; using "
-                    "non-deterministic fallback %s (its on-disk compile "
-                    "cache will not persist across restarts).",
-                    type(self).__name__,
-                    compile_prefix,
-                )
+                cls_name = type(self).__name__
+                idx = next(class_counters.setdefault(cls_name, itertools.count()))
+                compile_prefix = cls_name if idx == 0 else f"{cls_name}_{idx}"
         original_init(self, compile_prefix=compile_prefix, is_encoder=is_encoder)
 
     patched_init._tpu_compile_prefix_isolation_patch = True

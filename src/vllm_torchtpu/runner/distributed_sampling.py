@@ -92,8 +92,7 @@ def _ineligible_reason(
     *,
     speculative: bool,
 ) -> tuple[torch.nn.Module | None, str | None]:
-    if speculative:
-        return None, "speculative decoding uses the full-logits rejection sampler"
+    del speculative
     owner, reason = find_passthrough_head_owner(model)
     if owner is None:
         return None, reason

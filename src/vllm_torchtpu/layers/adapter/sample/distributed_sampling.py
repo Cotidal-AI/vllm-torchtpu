@@ -275,3 +275,181 @@ def sample_pure_temp(
     )
     sampled = _select_column(gathered[:, :, 1], winner)
     return torch.where(temperatures <= SAMPLING_EPS, greedy, sampled)
+
+
+def _safe_logaddexp(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """``log(exp(a) + exp(b))`` returning ``-inf`` (not NaN) on ``(-inf, -inf)``."""
+    m = torch.maximum(a, b)
+    neg_inf = torch.isinf(m) & (m < 0)
+    safe_a = torch.where(neg_inf, torch.zeros_like(a), a)
+    safe_b = torch.where(neg_inf, torch.zeros_like(b), b)
+    safe_m = torch.where(neg_inf, torch.zeros_like(m), m)
+    return torch.where(
+        neg_inf,
+        m,
+        safe_m + torch.log1p(torch.exp(-torch.abs(safe_a - safe_b))),
+    )
+
+
+def spec_extract_topk_candidates(
+    owner: torch.nn.Module,
+    hidden_states: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Extracts and all-gathers exact per-shard top candidates for spec verify.
+
+    Returns ``(all_logits, all_ids, greedy)`` shaped ``[T, TP * M]``,
+    ``[T, TP * M]`` (int32), and ``[T]`` (int32).
+    """
+    rows = hidden_states.shape[0]
+    logits, vocab_start, greedy_pair, tp_size = _prepare_shard_logits(
+        owner, hidden_states
+    )
+    cand_logits, cand_ids = _extract_candidates(logits, vocab_start)
+    num_cands = cand_logits.shape[-1]
+
+    payload = torch.cat(
+        [cand_logits.to(torch.float32).view(torch.int32), cand_ids], dim=-1
+    )
+    gathered, greedy = _gather_with_greedy(payload, greedy_pair, tp_size)
+    all_logits = gathered[:, :, :num_cands].reshape(rows, -1).view(torch.float32)
+    all_ids = gathered[:, :, num_cands : 2 * num_cands].reshape(rows, -1)
+    return all_logits, all_ids, greedy.squeeze(-1).to(torch.int32)
+
+
+def spec_verify_topk_topp_from_candidates(
+    all_logits: torch.Tensor,
+    all_ids: torch.Tensor,
+    greedy: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    u: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact ``TOPK_TOPP`` spec verify over merged per-shard top candidates.
+
+    For rows with ``draft_token_ids >= 0`` (target verify positions), computes
+    exact ``p(draft_token_id)`` under ``softmax(apply_top_k_top_p(logits / T))``
+    and samples from the residual distribution with ``draft_token_id`` removed.
+    For rows with ``draft_token_ids < 0`` (bonus or placeholder positions),
+    samples from the full masked distribution.
+    """
+    draft_ids = draft_token_ids.to(torch.int32)
+    valid_draft = draft_ids >= 0
+
+    scaled = all_logits / _safe_temperatures(temperatures)
+    masked = apply_top_k_top_p(scaled, top_k, top_p, topk_candidates=0)
+    masked = torch.where(
+        masked <= MASKED_LOGIT_VALUE, torch.full_like(masked, float("-inf")), masked
+    )
+    probs = torch.softmax(masked, dim=-1)
+
+    is_draft = valid_draft.unsqueeze(-1) & (all_ids == draft_ids.unsqueeze(-1))
+    zero_probs = torch.zeros_like(probs)
+    p_draft = torch.where(is_draft, probs, zero_probs).sum(dim=-1)
+    recover_probs = torch.where(is_draft, zero_probs, probs)
+    has_recovery_mass = torch.any(recover_probs > 0.0, dim=-1)
+
+    recover_masked = torch.where(
+        is_draft, torch.full_like(masked, float("-inf")), masked
+    )
+    noisy = recover_masked + gumbel_noise_from_uniform(u[:, : all_logits.shape[-1]])
+    sampled = (
+        _select_column(all_ids, torch.argmax(noisy, dim=-1, keepdim=True))
+        .squeeze(-1)
+        .to(torch.int32)
+    )
+    is_greedy = temperatures.squeeze(-1) <= SAMPLING_EPS
+    row_sampled = torch.where(
+        is_greedy | (valid_draft & ~has_recovery_mass), greedy, sampled
+    )
+    return p_draft, row_sampled, greedy
+
+
+def spec_verify_pure_temp_rows(
+    owner: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    temperatures: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    u: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact ``PURE_TEMP`` spec verify from sharded LM-head logits.
+
+    Computes both the full-shard logsumexp (via ``logaddexp`` of the
+    draft-masked logsumexp and the local draft logit) and an exact Gumbel-max
+    sample from the draft-masked residual distribution in a single pass over
+    the local ``[T, V_shard]`` logits, all-gathering only 6 int32s per row.
+    """
+    logits, vocab_start, greedy_pair, tp_size = _prepare_shard_logits(
+        owner, hidden_states
+    )
+    shard_vocab = logits.shape[-1]
+    scaled = logits.to(torch.float32) / _safe_temperatures(temperatures)
+
+    draft_ids = draft_token_ids.to(torch.int32)
+    valid_draft = draft_ids >= 0
+    local_draft = draft_ids - vocab_start
+    in_shard = valid_draft & (local_draft >= 0) & (local_draft < shard_vocab)
+    safe_local_draft = torch.where(
+        in_shard, local_draft, torch.zeros_like(local_draft)
+    ).to(torch.int64)
+    gathered_draft_logit = scaled.gather(-1, safe_local_draft.unsqueeze(-1))
+    draft_logit_local = torch.where(
+        in_shard.unsqueeze(-1),
+        gathered_draft_logit,
+        torch.full_like(gathered_draft_logit, float("-inf")),
+    )
+
+    cols = torch.arange(shard_vocab, dtype=torch.int32, device=logits.device)
+    is_local_draft = in_shard.unsqueeze(-1) & (
+        cols.unsqueeze(0) == local_draft.unsqueeze(-1)
+    )
+    scaled_masked = torch.where(
+        is_local_draft,
+        torch.full_like(scaled, float("-inf")),
+        scaled,
+    )
+    blocks = _pad_to_blocks(scaled_masked, CANDIDATE_BLOCK)
+    shard_lse_masked, token_id, u_cross = _sample_within_shard(
+        blocks, vocab_start, tp_size, u
+    )
+    shard_lse_full = _safe_logaddexp(shard_lse_masked, draft_logit_local)
+
+    payload = torch.cat(
+        [
+            shard_lse_full.view(torch.int32),
+            draft_logit_local.view(torch.int32),
+            shard_lse_masked.view(torch.int32),
+            token_id,
+        ],
+        dim=-1,
+    )
+    gathered, greedy = _gather_with_greedy(payload, greedy_pair, tp_size)
+    greedy = greedy.squeeze(-1).to(torch.int32)
+    all_lse_full = gathered[:, :, 0].view(torch.float32)
+    all_draft_logit = gathered[:, :, 1].view(torch.float32)
+    all_lse_masked = gathered[:, :, 2].view(torch.float32)
+    all_ids = gathered[:, :, 3]
+
+    global_lse = torch.logsumexp(all_lse_full, dim=-1)
+    global_draft_logit = torch.amax(all_draft_logit, dim=-1)
+    p_draft = torch.where(
+        valid_draft,
+        torch.exp(global_draft_logit - global_lse),
+        torch.zeros_like(global_lse),
+    )
+    global_lse_masked = torch.logsumexp(all_lse_masked, dim=-1)
+    has_recovery_mass = torch.isfinite(global_lse_masked) & (
+        torch.exp(global_lse_masked - global_lse) > 0.0
+    )
+    winner = torch.argmax(
+        all_lse_masked + gumbel_noise_from_uniform(u_cross),
+        dim=-1,
+        keepdim=True,
+    )
+    sampled = _select_column(all_ids, winner).squeeze(-1).to(torch.int32)
+    is_greedy = temperatures.squeeze(-1) <= SAMPLING_EPS
+    row_sampled = torch.where(
+        is_greedy | (valid_draft & ~has_recovery_mass), greedy, sampled
+    )
+    return p_draft, row_sampled, greedy

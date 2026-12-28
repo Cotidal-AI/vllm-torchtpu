@@ -250,6 +250,40 @@ class RejectionSampler:
             self.synthetic_mode,
         )
 
+    def forward_precomputed(
+        self,
+        draft_token_ids: torch.Tensor,
+        row_p_draft: torch.Tensor,
+        row_sampled_ids: torch.Tensor,
+        row_greedy_ids: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+        bonus_logits_indices: torch.Tensor,
+        num_draft_tokens: torch.Tensor,
+        segment_ids: torch.Tensor,
+        group_indices: torch.Tensor,
+        max_draft_tokens: int,
+        target_is_greedy: torch.Tensor,
+        accept_u: torch.Tensor,
+    ) -> torch.Tensor:
+        """Non-greedy rejection sampling from precomputed per-row probabilities
+        and recovery/bonus samples (used by vocab-parallel spec verification)."""
+        return _precomputed_rejection_sample_with_segment(
+            draft_token_ids,
+            row_p_draft,
+            row_sampled_ids,
+            row_greedy_ids,
+            target_logits_indices,
+            bonus_logits_indices,
+            num_draft_tokens,
+            segment_ids,
+            group_indices,
+            max_draft_tokens,
+            target_is_greedy,
+            accept_u,
+            self.synthetic_conditional_rates,
+            self.synthetic_mode,
+        )
+
 
 def _get_segment_info(num_draft_tokens: torch.Tensor, total_tokens: int):
     """Helper to create segment IDs and per-segment indices."""
@@ -676,6 +710,145 @@ def _random_rejection_sample_with_segment(
     )
     scatter_group_indices = torch.where(
         valid_slot_mask, group_indices, torch.zeros_like(group_indices)
+    )
+    selected_tokens[scatter_segment_ids, scatter_group_indices] = main_tokens
+
+    accepted_count = torch.where(
+        all_accepted,
+        num_draft_tokens,
+        first_rejection_idx_per_segment,
+    ).to(torch.int64)
+
+    batch_range = torch.arange(batch_size, dtype=torch.int64, device=device)
+    bonus_token_at_accepted_count = torch.where(
+        should_get_bonus,
+        bonus_token_ids.to(torch.int32),
+        selected_tokens[batch_range, accepted_count],
+    )
+    selected_tokens[batch_range, accepted_count] = bonus_token_at_accepted_count
+
+    return selected_tokens[:batch_size]
+
+
+@helper_compile("precomputed_rejection_sample_with_segment")
+def _precomputed_rejection_sample_with_segment(
+    draft_token_ids: torch.Tensor,
+    row_p_draft: torch.Tensor,
+    row_sampled_ids: torch.Tensor,
+    row_greedy_ids: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+    bonus_logits_indices: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    max_draft_tokens: int,
+    target_is_greedy: torch.Tensor,
+    accept_u: torch.Tensor,
+    synthetic_conditional_rates: torch.Tensor | None,
+    synthetic_mode: bool,
+) -> torch.Tensor:
+    """Vectorized non-greedy rejection sampling from precomputed per-row
+    probabilities and residual/bonus draws (vocab-parallel spec verify)."""
+    total_tokens = draft_token_ids.shape[0]
+    batch_size = num_draft_tokens.shape[0]
+    device = draft_token_ids.device
+
+    bonus_token_ids = torch.index_select(row_sampled_ids, 0, bonus_logits_indices)
+    p_draft = torch.index_select(row_p_draft, 0, target_logits_indices)
+    recovered_token_ids = torch.index_select(row_sampled_ids, 0, target_logits_indices)
+    target_argmax = torch.index_select(row_greedy_ids, 0, target_logits_indices)
+
+    draft_token_ids_i32 = draft_token_ids.to(torch.int32)
+    valid_draft_token_ids = draft_token_ids_i32 >= 0
+
+    if synthetic_mode:
+        if synthetic_conditional_rates is None:
+            raise ValueError(
+                "synthetic rejection sampling requires synthetic_conditional_rates"
+            )
+        conditional_rates = synthetic_conditional_rates[group_indices.to(torch.int64)]
+        accepted = accept_u < conditional_rates
+    else:
+        accepted = torch.where(
+            target_is_greedy,
+            draft_token_ids_i32 == target_argmax,
+            accept_u < p_draft,
+        )
+    accepted = accepted & valid_draft_token_ids
+
+    batch_indices = torch.arange(batch_size, device=device).unsqueeze(1)
+    match_mask = segment_ids.unsqueeze(0) == batch_indices
+    draft_limits = num_draft_tokens.to(group_indices.dtype).unsqueeze(1)
+    valid_slot_mask = torch.any(
+        match_mask & (group_indices.unsqueeze(0) < draft_limits), dim=0
+    )
+    large_value = total_tokens
+
+    if total_tokens > 0:
+        rejection_indices = torch.where(
+            valid_slot_mask & ~accepted,
+            group_indices,
+            torch.tensor(large_value, dtype=torch.int32, device=device),
+        )
+        masked_rejection_indices = torch.where(
+            match_mask,
+            rejection_indices.unsqueeze(0),
+            torch.tensor(large_value, dtype=torch.int32, device=device),
+        )
+        first_rejection_idx_per_segment = torch.min(
+            masked_rejection_indices, dim=1
+        ).values
+    else:
+        first_rejection_idx_per_segment = torch.full(
+            (batch_size,),
+            large_value,
+            dtype=torch.int32,
+            device=device,
+        )
+
+    if total_tokens > 0:
+        safe_segment_ids = segment_ids.clamp(min=0, max=batch_size - 1)
+        first_rejection_idx_broadcast = first_rejection_idx_per_segment[
+            safe_segment_ids
+        ]
+        before_rejection = valid_slot_mask & (
+            group_indices < first_rejection_idx_broadcast
+        )
+        at_rejection = valid_slot_mask & (
+            group_indices == first_rejection_idx_broadcast
+        )
+        main_tokens = torch.where(
+            before_rejection,
+            draft_token_ids_i32,
+            torch.where(
+                at_rejection,
+                recovered_token_ids.to(torch.int32),
+                torch.tensor(PLACEHOLDER_TOKEN_ID, dtype=torch.int32, device=device),
+            ),
+        )
+    else:
+        main_tokens = torch.tensor([], dtype=torch.int32, device=device)
+
+    all_accepted = first_rejection_idx_per_segment == large_value
+    no_draft_tokens = num_draft_tokens == 0
+    should_get_bonus = all_accepted | no_draft_tokens
+
+    selected_tokens = torch.full(
+        (batch_size + 1, max_draft_tokens + 1),
+        PLACEHOLDER_TOKEN_ID,
+        dtype=torch.int32,
+        device=device,
+    )
+
+    segment_ids_i64 = segment_ids.to(torch.int64)
+    group_indices_i64 = group_indices.to(torch.int64)
+    scatter_segment_ids = torch.where(
+        valid_slot_mask,
+        segment_ids_i64,
+        torch.full_like(segment_ids_i64, batch_size),
+    )
+    scatter_group_indices = torch.where(
+        valid_slot_mask, group_indices_i64, torch.zeros_like(group_indices_i64)
     )
     selected_tokens[scatter_segment_ids, scatter_group_indices] = main_tokens
 
