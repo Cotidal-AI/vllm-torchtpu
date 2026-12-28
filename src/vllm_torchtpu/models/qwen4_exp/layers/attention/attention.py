@@ -281,6 +281,8 @@ class Qwen4ExpAttention(nn.Module):
                     kv_scales=kv_scales,
                     cos_sin_cache=self.rotary_emb.cos_sin_cache,
                     dense_attn=self.attn,
+                    k_scale_float=float(cast("float", getattr(self.attn, "_k_scale_float", 1.0))),
+                    v_scale_float=float(cast("float", getattr(self.attn, "_v_scale_float", 1.0))),
                 )
 
     def _out_proj(self, attn_out: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:

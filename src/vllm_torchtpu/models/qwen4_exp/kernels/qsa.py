@@ -23,7 +23,9 @@ import jax.numpy as jnp
 # Chunk sizes bounding HBM/VMEM peak during tiled sparse attention.
 SPARSE_TOKEN_BATCH = 64
 _SPARSE_ATTN_BATCH = 8
-SPARSE_BLOCK_TILE = 4096
+SPARSE_BLOCK_TILE = 2048
+_DECODE_INDEX_BLOCK_TILE = 512
+_DECODE_INDEX_TOKEN_BATCH = 32
 
 _FP8_MAX = float(jnp.finfo(jnp.float8_e4m3fn).max)
 _RAW_KEY_HEAD = 0
@@ -56,8 +58,10 @@ def qsa_attention(
     norm_eps: float,
     token_batch: int = SPARSE_TOKEN_BATCH,
     block_tile: int = SPARSE_BLOCK_TILE,
-) -> tuple[jax.Array, jax.Array]:
-    """Plain-XLA QSA math; returns (output, updated index_pool)."""
+    k_scale_float: float = 1.0,
+    v_scale_float: float = 1.0,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Plain-XLA / Pallas Batched-RPA QSA; returns (output, main_pool, index_pool)."""
     num_tokens, num_heads, head_dim, index_head_dim = _validate_qsa_inputs(
         q,
         index_q,
@@ -88,7 +92,7 @@ def qsa_attention(
         norm_eps=norm_eps,
     )
     sparse = valid & (((positions + 1) // compress_ratio) > topk_blocks)
-    out = jax.lax.cond(
+    out, main_pool = jax.lax.cond(
         jnp.any(sparse),
         lambda: _run_sparse_attention(
             q=q,
@@ -112,10 +116,12 @@ def qsa_attention(
             scale=scale,
             token_batch=token_batch,
             block_tile=block_tile,
+            k_scale_float=k_scale_float,
+            v_scale_float=v_scale_float,
         ),
-        lambda: dense_out,
+        lambda: (dense_out, main_pool),
     )
-    return out, index_pool
+    return out, main_pool, index_pool
 
 
 def _validate_qsa_inputs(
@@ -187,11 +193,12 @@ def _update_index_pool(
     index_rows = _PagedRows(index_pool, block_tables, num_reqs)
     # Pooled key of the block ending at each position: earlier raw keys come
     # from this chunk or from the cache if the block started in an earlier step.
-    cached = index_rows.read(
-        index_rows.slots(request[:, None], positions[:, None] - jnp.arange(1, ratio)),
-        _RAW_KEY_HEAD,
-        index_head_dim,
-    ).astype(raw_keys.dtype)
+    r_pages, r_offs = index_rows.page_offset(
+        request[:, None], positions[:, None] - jnp.arange(1, ratio)
+    )
+    cached = index_rows.read_2d(r_pages, r_offs, _RAW_KEY_HEAD, index_head_dim).astype(
+        raw_keys.dtype
+    )
     shifted = jnp.stack(
         [jnp.roll(raw_keys, shift, axis=0) for shift in range(1, ratio)], axis=1
     )
@@ -205,9 +212,13 @@ def _update_index_pool(
         pooled_cos_sin,
     )
     pooled = jnp.where(((positions + 1) % ratio == 0)[:, None], pooled, 0)
-    # Padding tokens write into slot 0, the null block.
-    write_slots = jnp.where(valid, index_rows.slots(request, positions), 0)
-    return _write_index_rows(index_pool, write_slots, raw_keys, pooled, num_kv_heads)
+    # Padding tokens write into page 0, offset 0 (the null block).
+    w_pages, w_offs = index_rows.page_offset(request, positions)
+    w_pages = jnp.where(valid, w_pages, 0)
+    w_offs = jnp.where(valid, w_offs, 0)
+    return _write_index_rows_2d(
+        index_pool, w_pages, w_offs, raw_keys, pooled, num_kv_heads
+    )
 
 
 def _topk_for_req(
@@ -223,52 +234,357 @@ def _topk_for_req(
     matmul_dtype: jnp.dtype,
     index_head_dim: int,
 ) -> jax.Array:
-    """Shared pooled-key scan over block tiles for M tokens of one request."""
+    """Shared pooled-key while_loop scan over block tiles for M tokens of one req."""
+    del num_tiles
     iq_m = iq.astype(matmul_dtype)
     max_visible = jnp.max(visible)
     tile_offsets = jnp.arange(tile_size, dtype=jnp.int32)
     inv_sqrt_d = 1.0 / math.sqrt(index_head_dim)
-    init = (
-        jnp.full((iq.shape[0], topk_blocks), -jnp.inf, jnp.float32),
-        jnp.zeros((iq.shape[0], topk_blocks), jnp.int32),
-    )
+    init_scores = jnp.full((iq.shape[0], topk_blocks), -jnp.inf, jnp.float32)
+    init_ids = jnp.zeros((iq.shape[0], topk_blocks), jnp.int32)
 
-    def scan_tile(
-        carry: tuple[jax.Array, jax.Array], tile_idx: jax.Array
-    ) -> tuple[tuple[jax.Array, jax.Array], None]:
-        best_scores, best_ids = carry
-        tile_start = tile_idx * tile_size
+    def cond_fn(state: tuple[jax.Array, jax.Array, jax.Array]) -> jax.Array:
+        return state[0] < max_visible
 
-        def score_tile() -> tuple[jax.Array, jax.Array]:
-            bids = tile_start + tile_offsets
-            keys = updated_index.read(
-                updated_index.slots(req, bids * ratio + ratio - 1),
-                _POOLED_KEY_HEAD,
-                index_head_dim,
-            ).astype(matmul_dtype)
-            keys = jnp.where((bids < max_visible)[:, None], keys, 0)
-            dots = jnp.einsum(
-                "mhd,bd->mhb",
-                iq_m,
-                keys,
-                preferred_element_type=jnp.float32,
-            )
-            scores = jnp.maximum(dots, 0.0).sum(axis=1) * inv_sqrt_d
-            scores = jnp.where(bids[None, :] < visible[:, None], scores, -jnp.inf)
-            t_scores, t_local = jax.lax.top_k(scores, topk_blocks)
-            all_scores = jnp.concatenate([best_scores, t_scores], axis=-1)
-            all_ids = jnp.concatenate([best_ids, tile_start + t_local], axis=-1)
-            m_scores, m_idx = jax.lax.top_k(all_scores, topk_blocks)
-            return m_scores, jnp.take_along_axis(all_ids, m_idx, axis=-1)
-
-        # Tiles past max(visible) are skipped without touching HBM.
+    def body_fn(
+        state: tuple[jax.Array, jax.Array, jax.Array],
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        tile_start, best_scores, best_ids = state
+        bids = tile_start + tile_offsets
+        p, o = updated_index.page_offset(req, bids * ratio + (ratio - 1))
+        keys = updated_index.read_2d(p, o, _POOLED_KEY_HEAD, index_head_dim).astype(
+            matmul_dtype
+        )
+        keys = jnp.where((bids < max_visible)[:, None], keys, 0)
+        dots = jnp.einsum(
+            "mhd,bd->mhb",
+            iq_m,
+            keys,
+            preferred_element_type=jnp.float32,
+        )
+        scores = jnp.maximum(dots, 0.0).sum(axis=1) * inv_sqrt_d
+        scores = jnp.where(bids[None, :] < visible[:, None], scores, -jnp.inf)
+        t_scores, t_local = jax.lax.top_k(scores, topk_blocks)
+        all_scores = jnp.concatenate([best_scores, t_scores], axis=-1)
+        all_ids = jnp.concatenate([best_ids, tile_start + t_local], axis=-1)
+        m_scores, m_idx = jax.lax.top_k(all_scores, topk_blocks)
         return (
-            jax.lax.cond(tile_start < max_visible, score_tile, lambda: carry),
-            None,
+            tile_start + tile_size,
+            m_scores,
+            jnp.take_along_axis(all_ids, m_idx, axis=-1),
         )
 
-    (_, top), _ = jax.lax.scan(scan_tile, init, jnp.arange(num_tiles, dtype=jnp.int32))
+    _, _, top = jax.lax.while_loop(
+        cond_fn, body_fn, (jnp.int32(0), init_scores, init_ids)
+    )
     return top
+
+
+def _topk_page_aligned_sc_single(
+    index_pool: jax.Array,
+    block_tables_2d: jax.Array,
+    req: jax.Array,
+    visible: jax.Array,
+    iq: jax.Array,
+    *,
+    ratio: int,
+    topk_blocks: int,
+    pages_per_tile: int,
+    matmul_dtype: jnp.dtype,
+    index_head_dim: int,
+) -> jax.Array:
+    """Page-aligned whole-page gather + SparseCore exact top-k for 1 request."""
+    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.sparsecore_topk import (
+        sparsecore_topk,
+    )
+
+    page_size = index_pool.shape[1]
+    page_groups = page_size // ratio
+    tile_blocks = pages_per_tile * page_groups
+    inv_sqrt_d = 1.0 / math.sqrt(index_head_dim)
+    iq_m = iq.astype(matmul_dtype)
+    max_vis = jnp.max(visible)
+    tile_p = jnp.arange(pages_per_tile, dtype=jnp.int32)
+    offs = jnp.tile(
+        jnp.arange(ratio - 1, page_size, ratio, dtype=jnp.int32), pages_per_tile
+    )
+    max_p = block_tables_2d.shape[1] - 1
+
+    def score_tile(p0: jax.Array) -> tuple[jax.Array, jax.Array]:
+        p_idx = jnp.clip(p0 + tile_p, 0, max_p)
+        phys = block_tables_2d[req, p_idx]  # [pages_per_tile]
+        pages = jnp.repeat(phys, page_groups)  # [tile_blocks]
+        # 2D full-row gather [pages, offs] hits hardware SparseCore gather on fp8
+        # pools (whereas strided slice+gather falls back to a dynamic-slice loop).
+        rows = index_pool[pages, offs]
+        keys = rows[:, 0, _POOLED_KEY_HEAD, :index_head_dim].astype(matmul_dtype)
+        dots = jnp.einsum("mhd,bd->mhb", iq_m, keys, preferred_element_type=jnp.float32)
+        scores = jnp.maximum(dots, 0.0).sum(axis=1) * inv_sqrt_d  # [M, tile_blocks]
+        row_lens = jnp.clip(visible - p0 * page_groups, 0, tile_blocks)
+        t_idx, t_bits = sparsecore_topk(
+            scores, topk_blocks, row_lengths=row_lens, return_scores=True
+        )
+        return p0 * page_groups + jnp.maximum(t_idx, 0), t_bits
+
+    init_ids, init_bits = score_tile(jnp.int32(0))
+
+    def cond_fn(st: tuple[jax.Array, jax.Array, jax.Array]) -> jax.Array:
+        return st[0] * page_groups < max_vis
+
+    def body_fn(
+        st: tuple[jax.Array, jax.Array, jax.Array],
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        p0, best_ids, best_bits = st
+        t_ids, t_bits = score_tile(p0)
+        all_bits = jnp.concatenate([best_bits, t_bits], axis=-1)
+        all_ids = jnp.concatenate([best_ids, t_ids], axis=-1)
+        m_idx, m_bits = sparsecore_topk(all_bits, topk_blocks, return_scores=True)
+        return (
+            p0 + pages_per_tile,
+            jnp.take_along_axis(all_ids, jnp.maximum(m_idx, 0), axis=-1),
+            m_bits,
+        )
+
+    _, top_ids, _ = jax.lax.while_loop(
+        cond_fn, body_fn, (jnp.int32(pages_per_tile), init_ids, init_bits)
+    )
+    return top_ids
+
+
+def _topk_page_aligned_sc_grouped(
+    index_pool: jax.Array,
+    block_tables_2d: jax.Array,
+    reqs: jax.Array,
+    visible: jax.Array,
+    iq: jax.Array,
+    sparse_mask: jax.Array,
+    *,
+    group_w: int,
+    ratio: int,
+    topk_blocks: int,
+    pages_per_tile: int,
+    matmul_dtype: jnp.dtype,
+    index_head_dim: int,
+) -> jax.Array:
+    """Page-aligned whole-page gather + SparseCore exact top-k across requests.
+
+    When ``group_w > 1`` (e.g. ``4`` for MTP K=3 verify windows where consecutive
+    tokens share a request), each request's pooled-key pages are gathered ONCE
+    and shared across all ``group_w`` queries.
+    """
+    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.sparsecore_topk import (
+        sparsecore_topk,
+    )
+
+    page_size = index_pool.shape[1]
+    page_groups = page_size // ratio
+    tile_blocks = pages_per_tile * page_groups
+    inv_sqrt_d = 1.0 / math.sqrt(index_head_dim)
+    num_toks = iq.shape[0]
+    B = num_toks // group_w
+    iq_g = iq.astype(matmul_dtype).reshape(B, group_w, iq.shape[1], index_head_dim)
+    u_reqs = reqs.reshape(B, group_w)[:, 0]
+    eff_vis = jnp.where(sparse_mask, visible, 0).reshape(B, group_w)
+    max_vis = jnp.max(eff_vis)
+    tile_p = jnp.arange(pages_per_tile, dtype=jnp.int32)
+    offs = jnp.tile(
+        jnp.arange(ratio - 1, page_size, ratio, dtype=jnp.int32), pages_per_tile
+    )[None, :]
+    max_p = block_tables_2d.shape[1] - 1
+
+    def score_tile(p0: jax.Array) -> tuple[jax.Array, jax.Array]:
+        p_idx = jnp.clip(p0 + tile_p, 0, max_p)
+        phys = block_tables_2d[u_reqs[:, None], p_idx[None, :]]  # [B, pages_per_tile]
+        pages = jnp.repeat(phys, page_groups, axis=1)  # [B, tile_blocks]
+        # 2D full-row gather [pages, offs] hits hardware SparseCore gather on fp8
+        # pools (whereas strided slice+gather falls back to a dynamic-slice loop).
+        rows = index_pool[pages, offs]
+        keys = rows[:, :, 0, _POOLED_KEY_HEAD, :index_head_dim].astype(matmul_dtype)
+        dots = jnp.einsum(
+            "mwhd,mbd->mwhb", iq_g, keys, preferred_element_type=jnp.float32
+        )
+        scores = (jnp.maximum(dots, 0.0).sum(axis=2) * inv_sqrt_d).reshape(
+            num_toks, tile_blocks
+        )
+        row_lens = jnp.clip(eff_vis.reshape(num_toks) - p0 * page_groups, 0, tile_blocks)
+        t_idx, t_bits = sparsecore_topk(
+            scores, topk_blocks, row_lengths=row_lens, return_scores=True
+        )
+        return p0 * page_groups + jnp.maximum(t_idx, 0), t_bits
+
+    init_ids, init_bits = score_tile(jnp.int32(0))
+
+    def cond_fn(st: tuple[jax.Array, jax.Array, jax.Array]) -> jax.Array:
+        return st[0] * page_groups < max_vis
+
+    def body_fn(
+        st: tuple[jax.Array, jax.Array, jax.Array],
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        p0, best_ids, best_bits = st
+        t_ids, t_bits = score_tile(p0)
+        all_bits = jnp.concatenate([best_bits, t_bits], axis=-1)
+        all_ids = jnp.concatenate([best_ids, t_ids], axis=-1)
+        m_idx, m_bits = sparsecore_topk(all_bits, topk_blocks, return_scores=True)
+        return (
+            p0 + pages_per_tile,
+            jnp.take_along_axis(all_ids, jnp.maximum(m_idx, 0), axis=-1),
+            m_bits,
+        )
+
+    _, top_ids, _ = jax.lax.while_loop(
+        cond_fn, body_fn, (jnp.int32(pages_per_tile), init_ids, init_bits)
+    )
+    return top_ids
+
+
+def _topk_multi_req(
+    updated_index: _PagedRows,
+    reqs: jax.Array,
+    visible: jax.Array,
+    iq: jax.Array,
+    sparse_mask: jax.Array,
+    *,
+    ratio: int,
+    topk_blocks: int,
+    tile_size: int,
+    matmul_dtype: jnp.dtype,
+    index_head_dim: int,
+) -> jax.Array:
+    """Vectorized batched pooled-key top-k across M tokens from distinct requests.
+
+    Replaces the sequential per-token scan with batched gathers + MXU matmul +
+    batched top_k, looping only up to max(visible) among sparse tokens.
+    """
+    iq_m = iq.astype(matmul_dtype)
+    eff_visible = jnp.where(sparse_mask, visible, 0)
+    max_visible = jnp.max(eff_visible)
+    tile_offsets = jnp.arange(tile_size, dtype=jnp.int32)
+    inv_sqrt_d = 1.0 / math.sqrt(index_head_dim)
+    init_scores = jnp.full((iq.shape[0], topk_blocks), -jnp.inf, jnp.float32)
+    init_ids = jnp.zeros((iq.shape[0], topk_blocks), jnp.int32)
+
+    def cond_fn(state: tuple[jax.Array, jax.Array, jax.Array]) -> jax.Array:
+        return state[0] < max_visible
+
+    def body_fn(
+        state: tuple[jax.Array, jax.Array, jax.Array],
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        tile_start, best_scores, best_ids = state
+        bids = tile_start + tile_offsets
+        p, o = updated_index.page_offset(
+            reqs[:, None], bids[None, :] * ratio + (ratio - 1)
+        )
+        keys = updated_index.read_2d(p, o, _POOLED_KEY_HEAD, index_head_dim).astype(
+            matmul_dtype
+        )
+        in_bounds = bids[None, :] < eff_visible[:, None]
+        keys = jnp.where(in_bounds[..., None], keys, 0)
+        dots = jnp.einsum(
+            "mhd,mbd->mhb",
+            iq_m,
+            keys,
+            preferred_element_type=jnp.float32,
+        )
+        scores = jnp.maximum(dots, 0.0).sum(axis=1) * inv_sqrt_d
+        scores = jnp.where(in_bounds, scores, -jnp.inf)
+        t_scores, t_local = jax.lax.top_k(scores, topk_blocks)
+        all_scores = jnp.concatenate([best_scores, t_scores], axis=-1)
+        all_ids = jnp.concatenate([best_ids, tile_start + t_local], axis=-1)
+        m_scores, m_idx = jax.lax.top_k(all_scores, topk_blocks)
+        return (
+            tile_start + tile_size,
+            m_scores,
+            jnp.take_along_axis(all_ids, m_idx, axis=-1),
+        )
+
+    _, _, top = jax.lax.while_loop(
+        cond_fn, body_fn, (jnp.int32(0), init_scores, init_ids)
+    )
+    return top
+
+
+def _attend_batched_rpa(
+    *,
+    c_req: jax.Array,
+    c_pos: jax.Array,
+    top: jax.Array,
+    c_q: jax.Array,
+    c_sp: jax.Array,
+    c_dout: jax.Array,
+    block_tables_2d: jax.Array,
+    main_pool: jax.Array,
+    num_kv_heads: int,
+    ratio: int,
+    scale: float,
+    k_scale_float: float,
+    v_scale_float: float,
+) -> tuple[jax.Array, jax.Array]:
+    """Zero-gather Pallas Batched RPA over virtual 4-token compression micro-pages.
+
+    Threads ``next_cache`` back to ``main_pool.shape`` so XLA aliases the donated
+    pool in place instead of cloning the full KV pool on every call.
+    """
+    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.batched_rpa import (
+        configs,
+        wrapper,
+    )
+
+    batch, budget = top.shape
+    page_size = main_pool.shape[1]
+    page_groups = page_size // ratio
+    lengths = jnp.where(c_sp, c_pos + 1, 0).astype(jnp.int32)
+    complete = lengths // ratio
+    count = jnp.minimum(complete, budget)
+    columns = jnp.arange(budget + 1, dtype=jnp.int32)[None, :]
+    groups = jnp.concatenate((top, jnp.zeros((batch, 1), jnp.int32)), axis=1)
+    groups = jnp.where(columns == count[:, None], complete[:, None], groups)
+    valid_col = (columns < count[:, None]) | (
+        (columns == count[:, None]) & ((lengths % ratio)[:, None] > 0)
+    )
+    safe = jnp.where(valid_col, groups, 0)
+    req_tables = block_tables_2d[c_req]
+    phys = jnp.take_along_axis(req_tables, safe // page_groups, axis=1)
+    pages = jnp.where(valid_col, phys * page_groups + safe % page_groups, 0)
+    kv_lens = (count * ratio + lengths % ratio).astype(jnp.int32)
+    cu_q_lens = jnp.concatenate(
+        (jnp.zeros((1,), jnp.int32), jnp.cumsum((lengths > 0).astype(jnp.int32)))
+    )
+    distribution = jnp.full((3,), batch, jnp.int32)
+
+    order = jnp.argsort(lengths == 0, stable=True)
+    query = c_q[order].astype(jnp.float32)
+    virtual_cache = main_pool.reshape(-1, ratio, *main_pool.shape[2:])
+    dummy_k = jnp.zeros((batch, num_kv_heads, c_q.shape[-1]), main_pool.dtype)
+    is_fp8 = main_pool.dtype == jnp.float8_e4m3fn
+    decode = configs.BlockSizes(bq_sz=1, bq_c_sz=1, bkv_sz=512, batch_size=16)
+    prefill = configs.BlockSizes(bq_sz=1, bq_c_sz=1, bkv_sz=512, batch_size=1)
+    out, next_cache = wrapper.ragged_paged_attention(
+        query,
+        dummy_k,
+        dummy_k,
+        virtual_cache,
+        kv_lens,
+        pages.reshape(-1),
+        cu_q_lens,
+        distribution,
+        sm_scale=scale,
+        q_scale=None,
+        k_scale=k_scale_float if is_fp8 else None,
+        v_scale=v_scale_float if is_fp8 else None,
+        out_dtype=jnp.dtype(jnp.float32),
+        skip_kv_update=True,
+        kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+        decode_block_sizes=decode,
+        prefill_block_sizes=prefill,
+        decode_only=True,
+        lean_kv_fetch=True,
+        compact_kv_schedule=True,
+    )
+    rows = jnp.minimum(cu_q_lens[:-1], batch - 1)
+    c_out = out[rows, :, : c_q.shape[-1]].astype(c_dout.dtype)
+    return jnp.where(c_sp[:, None, None], c_out, c_dout), next_cache.reshape(
+        main_pool.shape
+    )
 
 
 def _attend_one(
@@ -346,18 +662,53 @@ def _run_sparse_attention(
     scale: float,
     token_batch: int,
     block_tile: int,
-) -> jax.Array:
+    k_scale_float: float = 1.0,
+    v_scale_float: float = 1.0,
+) -> tuple[jax.Array, jax.Array]:
     """Chunked tiled sparse attention replacing dense_out where sparse is True."""
     updated_index = _PagedRows(index_pool, block_tables, num_reqs)
     main_rows = _PagedRows(main_pool, block_tables, num_reqs)
     total_blocks = updated_index.max_tokens // ratio
     tile_size = min(max(block_tile, topk_blocks), total_blocks)
+    decode_tile_size = min(max(_DECODE_INDEX_BLOCK_TILE, topk_blocks), total_blocks)
     num_tiles = math.ceil(total_blocks / tile_size)
     matmul_dtype = q.dtype
-    chunk_size = min(num_tokens, token_batch)
+    use_batched_rpa = (
+        jax.default_backend() == "tpu"
+        and main_pool.shape[1] % ratio == 0
+        and head_dim % 128 == 0
+        and main_pool.shape[-1] == head_dim
+        and main_pool.shape[2] == num_kv_heads
+    )
+    chunk_size = min(num_tokens, 256 if use_batched_rpa else token_batch)
     pad = (-num_tokens) % chunk_size
+    page_groups = index_pool.shape[1] // ratio
+    sc_pages_per_tile = max(4, math.ceil(topk_blocks / max(1, page_groups)))
+    use_sc_page_aligned = (
+        jax.default_backend() == "tpu"
+        and index_pool.shape[1] % ratio == 0
+        and page_groups > 0
+        and (sc_pages_per_tile * page_groups) % 16 == 0
+        and topk_blocks % 16 == 0
+        and index_pool.shape[2] == 1
+        and index_pool.shape[3] > _POOLED_KEY_HEAD
+        and index_pool.shape[4] >= index_head_dim
+    )
 
-    def topk(req: jax.Array, visible: jax.Array, iq: jax.Array) -> jax.Array:
+    def topk_single(req: jax.Array, visible: jax.Array, iq: jax.Array) -> jax.Array:
+        if use_sc_page_aligned:
+            return _topk_page_aligned_sc_single(
+                index_pool,
+                updated_index.tables,
+                req,
+                visible,
+                iq,
+                ratio=ratio,
+                topk_blocks=topk_blocks,
+                pages_per_tile=sc_pages_per_tile * 2,
+                matmul_dtype=matmul_dtype,
+                index_head_dim=index_head_dim,
+            )
         return _topk_for_req(
             updated_index,
             req,
@@ -370,6 +721,99 @@ def _run_sparse_attention(
             matmul_dtype=matmul_dtype,
             index_head_dim=index_head_dim,
         )
+
+    def topk_multi(
+        reqs: jax.Array, visible: jax.Array, iq: jax.Array, sp: jax.Array
+    ) -> jax.Array:
+        if use_sc_page_aligned:
+            if reqs.shape[0] % 4 == 0:
+                same_req_4 = jnp.all(
+                    reqs.reshape(-1, 4) == reqs.reshape(-1, 4)[:, :1]
+                )
+                return jax.lax.cond(
+                    same_req_4,
+                    lambda: _topk_page_aligned_sc_grouped(
+                        index_pool,
+                        updated_index.tables,
+                        reqs,
+                        visible,
+                        iq,
+                        sp,
+                        group_w=4,
+                        ratio=ratio,
+                        topk_blocks=topk_blocks,
+                        pages_per_tile=sc_pages_per_tile,
+                        matmul_dtype=matmul_dtype,
+                        index_head_dim=index_head_dim,
+                    ),
+                    lambda: _topk_page_aligned_sc_grouped(
+                        index_pool,
+                        updated_index.tables,
+                        reqs,
+                        visible,
+                        iq,
+                        sp,
+                        group_w=1,
+                        ratio=ratio,
+                        topk_blocks=topk_blocks,
+                        pages_per_tile=sc_pages_per_tile,
+                        matmul_dtype=matmul_dtype,
+                        index_head_dim=index_head_dim,
+                    ),
+                )
+            return _topk_page_aligned_sc_grouped(
+                index_pool,
+                updated_index.tables,
+                reqs,
+                visible,
+                iq,
+                sp,
+                group_w=1,
+                ratio=ratio,
+                topk_blocks=topk_blocks,
+                pages_per_tile=sc_pages_per_tile,
+                matmul_dtype=matmul_dtype,
+                index_head_dim=index_head_dim,
+            )
+        if reqs.shape[0] <= _DECODE_INDEX_TOKEN_BATCH:
+            return _topk_multi_req(
+                updated_index,
+                reqs,
+                visible,
+                iq,
+                sp,
+                ratio=ratio,
+                topk_blocks=topk_blocks,
+                tile_size=decode_tile_size,
+                matmul_dtype=matmul_dtype,
+                index_head_dim=index_head_dim,
+            )
+        sub_pad = (-reqs.shape[0]) % _DECODE_INDEX_TOKEN_BATCH
+        def _sub(_, sub):
+            sr, sv, si, ssp = sub
+            return None, _topk_multi_req(
+                updated_index,
+                sr,
+                sv,
+                si,
+                ssp,
+                ratio=ratio,
+                topk_blocks=topk_blocks,
+                tile_size=decode_tile_size,
+                matmul_dtype=matmul_dtype,
+                index_head_dim=index_head_dim,
+            )
+        _, tops = jax.lax.scan(
+            _sub,
+            None,
+            (
+                _pad_chunks(reqs, chunk_size=_DECODE_INDEX_TOKEN_BATCH, pad=sub_pad),
+                _pad_chunks(visible, chunk_size=_DECODE_INDEX_TOKEN_BATCH, pad=sub_pad),
+                _pad_chunks(iq, chunk_size=_DECODE_INDEX_TOKEN_BATCH, pad=sub_pad),
+                _pad_chunks(sp, chunk_size=_DECODE_INDEX_TOKEN_BATCH, pad=sub_pad),
+            ),
+        )
+        return tops.reshape(-1, topk_blocks)[: reqs.shape[0]]
 
     def attend(
         args: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
@@ -386,47 +830,55 @@ def _run_sparse_attention(
             matmul_dtype=matmul_dtype,
         )
 
-    def one_tok(
-        _: None,
-        tok: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
-    ) -> tuple[None, jax.Array]:
-        req, pos, iq, qh, sp, dout = tok
-
-        def compute() -> jax.Array:
-            top = topk(req, ((pos + 1) // ratio)[None], iq[None])[0]
-            return attend((req, pos, top, qh)).astype(dense_out.dtype)
-
-        return None, jax.lax.cond(sp, compute, lambda: dout)
+    def attend_chunk(
+        cur_pool, c_req, c_pos, top, c_q, c_sp, c_dout
+    ) -> tuple[jax.Array, jax.Array]:
+        if use_batched_rpa:
+            return _attend_batched_rpa(
+                c_req=c_req,
+                c_pos=c_pos,
+                top=top,
+                c_q=c_q,
+                c_sp=c_sp,
+                c_dout=c_dout,
+                block_tables_2d=main_rows.tables,
+                main_pool=cur_pool,
+                num_kv_heads=num_kv_heads,
+                ratio=ratio,
+                scale=scale,
+                k_scale_float=k_scale_float,
+                v_scale_float=v_scale_float,
+            )
+        c_out = jax.lax.map(
+            attend,
+            (c_req, c_pos, top, c_q),
+            batch_size=min(chunk_size, _SPARSE_ATTN_BATCH),
+        )
+        return jnp.where(c_sp[:, None, None], c_out.astype(dense_out.dtype), c_dout), cur_pool
 
     def run_chunk(
-        _: None,
+        cur_pool: jax.Array,
         chunk: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
-    ) -> tuple[None, jax.Array]:
+    ) -> tuple[jax.Array, jax.Array]:
         c_req, c_pos, c_iq, c_q, c_sp, c_dout = chunk
+        c_vis = (c_pos + 1) // ratio
 
-        def single_req() -> jax.Array:
-            top = topk(c_req[0], (c_pos + 1) // ratio, c_iq)
-            c_out = jax.lax.map(
-                attend,
-                (c_req, c_pos, top, c_q),
-                batch_size=min(chunk_size, _SPARSE_ATTN_BATCH),
+        def compute_chunk() -> tuple[jax.Array, jax.Array]:
+            top = jax.lax.cond(
+                jnp.all(c_req == c_req[0]),
+                lambda: topk_single(c_req[0], c_vis, c_iq),
+                lambda: topk_multi(c_req, c_vis, c_iq, c_sp),
             )
-            return jnp.where(c_sp[:, None, None], c_out.astype(dense_out.dtype), c_dout)
+            c_out, next_pool = attend_chunk(cur_pool, c_req, c_pos, top, c_q, c_sp, c_dout)
+            return next_pool, c_out
 
-        def per_token() -> jax.Array:
-            _, out = jax.lax.scan(
-                one_tok, None, (c_req, c_pos, c_iq, c_q, c_sp, c_dout)
-            )
-            return out
+        return jax.lax.cond(
+            jnp.any(c_sp), compute_chunk, lambda: (cur_pool, c_dout)
+        )
 
-        def compute_chunk() -> jax.Array:
-            return jax.lax.cond(jnp.all(c_req == c_req[0]), single_req, per_token)
-
-        return None, jax.lax.cond(jnp.any(c_sp), compute_chunk, lambda: c_dout)
-
-    _, chunks_out = jax.lax.scan(
+    main_pool, chunks_out = jax.lax.scan(
         run_chunk,
-        None,
+        main_pool,
         (
             _pad_chunks(request, chunk_size=chunk_size, pad=pad),
             _pad_chunks(positions, chunk_size=chunk_size, pad=pad),
@@ -436,7 +888,7 @@ def _run_sparse_attention(
             _pad_chunks(dense_out, chunk_size=chunk_size, pad=pad),
         ),
     )
-    return chunks_out.reshape(-1, num_heads, head_dim)[:num_tokens]
+    return chunks_out.reshape(-1, num_heads, head_dim)[:num_tokens], main_pool
 
 
 def _token_requests(
@@ -466,41 +918,55 @@ class _PagedRows:
         self.tables = block_tables.reshape(num_reqs, -1)
         self.max_tokens = self.tables.shape[1] * self.page_tokens
 
-    def slots(self, request: jax.Array, position: jax.Array) -> jax.Array:
+    def page_offset(
+        self, request: jax.Array, position: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
         position = jnp.clip(position, 0, self.max_tokens - 1)
         page = self.tables[request, position // self.page_tokens]
-        return page * self.page_tokens + position % self.page_tokens
+        return page, position % self.page_tokens
 
-    def read(self, slots: jax.Array, heads: int | jax.Array, dim: int) -> jax.Array:
-        """Rows [..., (heads,) dim] at ``slots``; K of kv head h is 2h, V is 2h + 1."""
-        pool = self.pool
-        rows = pool.reshape(-1, *pool.shape[2:])[slots]
-        pack = pool.shape[3]
+    def slots(self, request: jax.Array, position: jax.Array) -> jax.Array:
+        page, offset = self.page_offset(request, position)
+        return page * self.page_tokens + offset
+
+    def read_2d(
+        self,
+        pages: jax.Array,
+        offsets: jax.Array,
+        heads: int | jax.Array,
+        dim: int,
+    ) -> jax.Array:
+        """Direct 2D gather on (pages, page_tokens) without flattening the 5D pool."""
+        rows = self.pool[pages, offsets]
+        pack = self.pool.shape[3]
         heads = jnp.asarray(heads)
         return rows[..., heads // pack, heads % pack, :dim]
 
+    def read(self, slots: jax.Array, heads: int | jax.Array, dim: int) -> jax.Array:
+        """Rows [..., (heads,) dim] at ``slots``; K of kv head h is 2h, V is 2h + 1."""
+        return self.read_2d(
+            slots // self.page_tokens, slots % self.page_tokens, heads, dim
+        )
 
-def _write_index_rows(
+
+def _write_index_rows_2d(
     pool: jax.Array,
-    slots: jax.Array,
+    pages: jax.Array,
+    offsets: jax.Array,
     keys: jax.Array,
     values: jax.Array,
     num_kv_heads: int,
 ) -> jax.Array:
-    """Write K = keys (head 0), V = values (head 1) to every kv head at slots."""
+    """In-place 2D scatter into (pages, page_tokens) without flattening the 5D pool."""
     num_tokens, dim = keys.shape
     groups, pack, width = pool.shape[2:]
     kv = jnp.stack([keys, values], axis=1)
     kv = jnp.tile(kv, (1, num_kv_heads, 1))
     kv = jnp.pad(kv, ((0, 0), (0, groups * pack - 2 * num_kv_heads), (0, width - dim)))
-    # TODO(QSA): normalize_kv_cache_specs_for_tpu forces Attention caches to the
-    # global kv_cache_dtype, so index_pool inherits unscaled fp8 under fp8 KV.
-    # Keep index keys natively bf16 once a dedicated compact index spec lands.
     if pool.dtype == jnp.float8_e4m3fn:
         kv = jnp.clip(kv, -_FP8_MAX, _FP8_MAX)
     kv = kv.astype(pool.dtype).reshape(num_tokens, groups, pack, width)
-    flat = pool.reshape(-1, groups, pack, width)
-    return flat.at[slots].set(kv).reshape(pool.shape)
+    return pool.at[pages, offsets].set(kv)
 
 
 def _rms_norm(x: jax.Array, weight: jax.Array, eps: float) -> jax.Array:

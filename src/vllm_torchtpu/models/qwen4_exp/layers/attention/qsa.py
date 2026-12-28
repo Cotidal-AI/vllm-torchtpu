@@ -157,6 +157,8 @@ class Qwen4ExpQSA(nn.Module):
         kv_scales: torch.Tensor | None,
         cos_sin_cache: torch.Tensor,
         dense_attn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
+        k_scale_float: float = 1.0,
+        v_scale_float: float = 1.0,
     ) -> torch.Tensor:
         """Runs QSA core attention (KV update + indexer + sparse attend).
 
@@ -210,4 +212,6 @@ class Qwen4ExpQSA(nn.Module):
             topk_blocks=self.topk_blocks,
             scale=self.scaling,
             norm_eps=self.norm_eps,
+            k_scale_float=k_scale_float,
+            v_scale_float=v_scale_float,
         )

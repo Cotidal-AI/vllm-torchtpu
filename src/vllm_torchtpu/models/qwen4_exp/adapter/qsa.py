@@ -45,9 +45,11 @@ def qsa_attention(
     scale: float,
     norm_eps: float,
     token_batch: int = qsa_kernel.SPARSE_TOKEN_BATCH,
+    k_scale_float: float = 1.0,
+    v_scale_float: float = 1.0,
 ) -> torch.Tensor:
     """Runs sparse QSA attention and updates ``index_pool`` in place."""
-    out, new_index_pool = _qsa_op(
+    out, new_main_pool, new_index_pool = _qsa_op(
         q,
         index_q,
         raw_keys,
@@ -68,15 +70,19 @@ def qsa_attention(
         scale,
         norm_eps,
         token_batch,
+        k_scale_float,
+        v_scale_float,
     )
-    # Donation plus copy_ is aliased in place by XLA.
+    # Donation plus copy_ is aliased in place by XLA (avoids cloning main_pool
+    # across the Batched-RPA virtual-page view).
+    main_pool.copy_(new_main_pool)
     index_pool.copy_(new_index_pool)
     return out
 
 
 @pallas.jax_op(
     hashed_op_name("pallas::qwen4_exp_qsa", qsa_kernel),
-    donate_argnums=(9,),
+    donate_argnums=(8, 9),
 )
 def _qsa_op(
     q: jax.Array,
@@ -99,7 +105,9 @@ def _qsa_op(
     scale: float,
     norm_eps: float,
     token_batch: int = qsa_kernel.SPARSE_TOKEN_BATCH,
-) -> tuple[jax.Array, jax.Array]:
+    k_scale_float: float = 1.0,
+    v_scale_float: float = 1.0,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
     return qsa_kernel.qsa_attention(
         q=q,
         index_q=index_q,
@@ -121,6 +129,8 @@ def _qsa_op(
         scale=scale,
         norm_eps=norm_eps,
         token_batch=token_batch,
+        k_scale_float=k_scale_float,
+        v_scale_float=v_scale_float,
     )
 
 
@@ -146,8 +156,15 @@ def _(
     scale: float,
     norm_eps: float,
     token_batch: int = qsa_kernel.SPARSE_TOKEN_BATCH,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    k_scale_float: float = 1.0,
+    v_scale_float: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     del q, index_q, raw_keys, positions, query_start_loc, seq_lens, block_tables
-    del main_pool, index_cos_sin, pooled_cos_sin, k_norm_weight, kv_scales
+    del index_cos_sin, pooled_cos_sin, k_norm_weight, kv_scales
     del num_kv_heads, compress_ratio, topk_blocks, scale, norm_eps, token_batch
-    return torch.empty_like(dense_out), torch.empty_like(index_pool)
+    del k_scale_float, v_scale_float
+    return (
+        torch.empty_like(dense_out),
+        torch.empty_like(main_pool),
+        torch.empty_like(index_pool),
+    )

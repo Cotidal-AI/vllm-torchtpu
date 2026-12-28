@@ -53,6 +53,41 @@ def pages_per_block(
     return block_size // page_tokens
 
 
+def _pallas_pool_bf16_ntok(
+    pool: jax.Array,
+    *,
+    pages_per_block: int,
+    w_elems: int,
+    window_dtype: jnp.dtype,
+    context_len: int,
+) -> tuple[int, int] | None:
+    """Returns (win_ntok, total_bf16_elems) if pool supports fast bf16 Pallas I/O."""
+    if (
+        jax.default_backend() != "tpu"
+        or pages_per_block != 1
+        or pool.ndim != _POOL_NDIM
+        or jnp.dtype(window_dtype) != jnp.bfloat16
+    ):
+        return None
+    elem_in = jnp.dtype(pool.dtype).itemsize
+    if (pool.shape[-2] * elem_in) % 2 != 0:
+        return None
+    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.cache_regions import (
+        region_rows,
+    )
+
+    win_ntok, _ = region_rows(pool, w_elems, jnp.bfloat16)
+    ctx_nibbles = context_len * 8  # 8 x 4-bit nibbles (exact ints 0..15 in bf16)
+    ctx_ntok, _ = region_rows(pool, ctx_nibbles, jnp.bfloat16)
+    if win_ntok + ctx_ntok > pool.shape[1]:
+        return None
+    # Single read covers [0, win_ntok + ctx_ntok) in bf16; win sits at [0, win_ntok),
+    # ctx_nibbles sits at the start of token row win_ntok.
+    row_bf16_elems = math.prod(pool.shape[2:]) * elem_in // 2
+    ctx_offset = win_ntok * row_bf16_elems
+    return win_ntok, ctx_offset
+
+
 def read_states(
     *,
     pool: jax.Array,
@@ -64,13 +99,49 @@ def read_states(
 ) -> tuple[jax.Array, jax.Array]:
     """Each request's (conv_window, ngram_context), bit-exact as last written."""
     window_dtype = jnp.dtype(window_dtype)
+    w_elems = math.prod(window_shape)
+    pallas_info = _pallas_pool_bf16_ntok(
+        pool,
+        pages_per_block=pages_per_block,
+        w_elems=w_elems,
+        window_dtype=window_dtype,
+        context_len=context_len,
+    )
+    if pallas_info is not None:
+        _, ctx_offset = pallas_info
+        ctx_nibbles = context_len * 8
+        from vllm_torchtpu.models.qwen4_exp.experimental.kernels import (
+            pool as pool_kernels,
+        )
+
+        # Single bf16 Pallas gather for both window and exact-integer nibble
+        # context: zero pool copies (~0.06 ms on TPU v7).
+        raw = pool_kernels.read_region(
+            pool,
+            block_ids,
+            elements=ctx_offset + ctx_nibbles,
+            dtype=jnp.bfloat16,
+            tok0=0,
+        )
+        window = raw[:, :w_elems].reshape(block_ids.shape[0], *window_shape)
+        raw_nibs = (
+            raw[:, ctx_offset : ctx_offset + ctx_nibbles]
+            .reshape(block_ids.shape[0], context_len, 8)
+            .astype(jnp.uint32)
+        )
+        shifts = jnp.arange(0, 32, 4, dtype=jnp.uint32)
+        context = jax.lax.bitcast_convert_type(
+            jnp.sum(raw_nibs << shifts[None, None, :], axis=-1, dtype=jnp.uint32),
+            jnp.int32,
+        )
+        return window, context
+
     w_elems, state_elems = _state_elems(
         pool.dtype, window_shape, window_dtype, context_len
     )
     pages_needed = _state_pages(pool, pages_per_block, state_elems)
     offsets = jnp.arange(pages_needed, dtype=block_ids.dtype)
     page_ids = (block_ids[:, None] * pages_per_block + offsets[None, :]).reshape(-1)
-    # Gather axis 0 directly before reshaping so XLA does not relayout the full pool.
     flat = pool[page_ids].reshape(block_ids.shape[0], -1)
     if _store_window_directly(pool.dtype, window_dtype):
         window = flat[:, :w_elems].reshape(block_ids.shape[0], *window_shape)
@@ -149,17 +220,89 @@ def write_states(
     _, state_elems = _state_elems(
         pool.dtype, window_shape, prev_windows.dtype, context_len
     )
-    pages_needed = _state_pages(pool, pages_per_block, state_elems)
-    padded_elems = pages_needed * math.prod(pool.shape[1:])
-    page_out_shape = (pages_needed, *pool.shape[1:])
     num_blocks = pool.shape[0] // pages_per_block
     store_directly = _store_window_directly(pool.dtype, prev_windows.dtype)
-
     total_entries = slots * num_reqs
     flat_blocks = block_ids.reshape(total_entries)
     flat_ends = ends.reshape(total_entries)
     # Bound upper range too because dynamic_update_slice clamps out-of-range starts.
     valid = (flat_blocks > 0) & (flat_blocks < num_blocks)
+
+    w_elems = math.prod(window_shape)
+    pallas_info = _pallas_pool_bf16_ntok(
+        pool,
+        pages_per_block=pages_per_block,
+        w_elems=w_elems,
+        window_dtype=prev_windows.dtype,
+        context_len=context_len,
+    )
+    if pallas_info is not None:
+        win_ntok, _ = pallas_info
+        from vllm_torchtpu.models.qwen4_exp.experimental.kernels import (
+            pool as pool_kernels,
+        )
+
+        # Preserve row-major last-writer-wins on duplicate block IDs; invalid or
+        # superseded entries get block_id=0 and are skipped without DMA.
+        idx_grid = jnp.arange(total_entries, dtype=jnp.int32)
+        same_later = (
+            (flat_blocks[:, None] == flat_blocks[None, :])
+            & valid[None, :]
+            & (idx_grid[None, :] > idx_grid[:, None])
+        )
+        keep = valid & ~jnp.any(same_later, axis=1)
+        write_blocks = jnp.where(keep, flat_blocks, 0).reshape(slots, num_reqs)
+
+        num_tokens = conv_input.shape[0]
+        w_len = prev_windows.shape[1]
+        c_len = prev_context.shape[1]
+        ar_c = jnp.arange(c_len, dtype=jnp.int32)[None, :]
+        starts = query_start_loc[:num_reqs]
+        prev_rows = [prev_windows[:, j, :] for j in range(w_len)]
+
+        # Per-slot pure-2D [num_reqs, channels] window build + in-place bf16
+        # Pallas DMA at tok0=0 (win) and tok0=win_ntok (exact bf16 nibbles for
+        # int32 context): zero uint16 relayouts, zero pool copies (~0.45 ms).
+        for s in range(slots):
+            wb = write_blocks[s]
+            slot_ends = ends[s]
+            out_rows = []
+            for k in range(w_len):
+                src_k = slot_ends - w_len + k
+                hist_k = jnp.clip(w_len + src_k, k, w_len - 1)
+                row = prev_rows[k]
+                for j in range(k + 1, w_len):
+                    row = jnp.where((hist_k == j)[:, None], prev_rows[j], row)
+                tok_k = jnp.clip(starts + src_k, 0, num_tokens - 1)
+                step_row = conv_input[tok_k].astype(prev_windows.dtype)
+                out_rows.append(jnp.where((src_k >= 0)[:, None], step_row, row))
+            win = jnp.concatenate(out_rows, axis=1)
+
+            c_src = slot_ends[:, None] - c_len + ar_c
+            c_tok = jnp.clip(starts[:, None] + c_src, 0, num_tokens - 1)
+            c_hist = jnp.clip(c_len + c_src, 0, c_len - 1)
+            c_from_hist = prev_context[:, 0][:, None]
+            for j in range(1, c_len):
+                c_from_hist = jnp.where(
+                    c_hist == j, prev_context[:, j][:, None], c_from_hist
+                )
+            ctx = jnp.where(c_src >= 0, token_ids[c_tok], c_from_hist)
+            shifts = jnp.arange(0, 32, 4, dtype=jnp.uint32)
+            ctx_bf16 = (
+                (
+                    jax.lax.bitcast_convert_type(ctx, jnp.uint32)[:, :, None]
+                    >> shifts[None, None, :]
+                )
+                & jnp.uint32(0xF)
+            ).astype(jnp.bfloat16).reshape(num_reqs, 8 * c_len)
+
+            pool = pool_kernels.write_region(pool, win, wb, tok0=0)
+            pool = pool_kernels.write_region(pool, ctx_bf16, wb, tok0=win_ntok)
+        return pool
+
+    pages_needed = _state_pages(pool, pages_per_block, state_elems)
+    padded_elems = pages_needed * math.prod(pool.shape[1:])
+    page_out_shape = (pages_needed, *pool.shape[1:])
     order = jnp.argsort(~valid, stable=True)
     num_valid = jnp.sum(valid, dtype=jnp.int32)
     trailing_zeros = (0,) * (pool.ndim - 1)

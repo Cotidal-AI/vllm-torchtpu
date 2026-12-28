@@ -23,6 +23,7 @@ parallelism.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
@@ -43,7 +44,11 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from vllm.model_executor.models.interfaces import HasInnerState, IsHybrid
+from vllm.model_executor.models.interfaces import (
+    HasInnerState,
+    IsHybrid,
+    SupportsKVCacheGrouping,
+)
 from vllm.model_executor.models.qwen3_5 import Qwen3_5Model
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
@@ -55,16 +60,36 @@ from vllm.models.qwen4_exp.common.hyperconnection import (
     GatedResidual,
     HyperConnectionConfig,
 )
+from vllm.utils.math_utils import cdiv
+from vllm.v1.core.kv_cache_planning import (
+    create_kv_cache_group_specs,
+    is_kv_cache_spec_uniform,
+)
+from vllm.v1.core.kv_cache_planning import (
+    get_kv_cache_groups as default_get_kv_cache_groups,
+)
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    HiddenStateCacheSpec,
+    KVCacheGroupSpec,
+    KVCacheSpec,
+    UniformTypeKVCacheSpecs,
+)
 
 from vllm_torchtpu.additional_config_flags import (
     ATTN_BATCHED_RPA_KEY,
     additional_config_bool,
 )
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen4_exp.distributed.sequence_parallel import (
     sp_all_gather,
     sp_reduce_scatter,
     sp_shard,
     tp_rank_buffer,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.vllm_adapter import (
+    build_decode_combine_mix_op as _build_hc_decode_combine_mix_op,
+    build_decode_mix_op as _build_hc_decode_mix_op,
 )
 from vllm_torchtpu.models.qwen4_exp.layers.attention import Qwen4ExpAttention
 from vllm_torchtpu.models.qwen4_exp.layers.moe import Qwen4ExpSparseMoeBlock
@@ -81,7 +106,8 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 
-def _hc_config(vllm_config: VllmConfig) -> HyperConnectionConfig:
+def hc_config(vllm_config: VllmConfig) -> HyperConnectionConfig:
+    """HyperConnectionConfig shared by target layers and the MTP head."""
     config = cast("Qwen4ExpTextConfig", vllm_config.model_config.hf_text_config)
     # Qwen4Exp checkpoints store one hc_norm weight per element of the
     # hc_count * hidden_size stream, normalized per stream.
@@ -93,6 +119,16 @@ def _hc_config(vllm_config: VllmConfig) -> HyperConnectionConfig:
         rms_norm_eps=config.rms_norm_eps,
         hc_per_branch_norm=True,
     )
+
+
+def drop_unused_indexer_mapper(module: nn.Module) -> WeightsMapper:
+    """Skips QSA indexer weights when no Qwen4ExpAttention builds an indexer."""
+    if any(
+        isinstance(sub, Qwen4ExpAttention) and sub.indexer is not None
+        for sub in module.modules()
+    ):
+        return WeightsMapper()
+    return WeightsMapper(orig_to_new_substr={".self_attn.indexer.": None})
 
 
 class Qwen4ExpDecoderLayer(nn.Module):
@@ -107,15 +143,24 @@ class Qwen4ExpDecoderLayer(nn.Module):
         vllm_config: VllmConfig,
         prefix: str,
         *,
+        layer_type: str | None = None,
+        enable_ple: bool = True,
+        sequence_parallel: bool | None = None,
         input_is_sharded: bool | None = None,
     ) -> None:
         super().__init__()
         config = cast("Qwen4ExpTextConfig", vllm_config.model_config.hf_text_config)
-        layer_types = config.layer_types
-        assert layer_types is not None
         layer_index = extract_layer_index(prefix)
-        self.layer_type = layer_types[layer_index]
-        self.sequence_parallel = vllm_config.parallel_config.enable_hc_sp
+        if layer_type is None:
+            layer_types = config.layer_types
+            assert layer_types is not None
+            layer_type = layer_types[layer_index]
+        self.layer_type = layer_type
+        self.sequence_parallel = (
+            vllm_config.parallel_config.enable_hc_sp
+            if sequence_parallel is None
+            else sequence_parallel
+        )
         self.input_is_sharded = (
             self.sequence_parallel if input_is_sharded is None else input_is_sharded
         )
@@ -151,7 +196,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         # its rank among them. Its state shares this layer's GDN state spec
         # (config.py admits PLE only on GDN layers).
         ple_layer_ids = config.ple_layer_ids or []
-        if layer_index + 1 in ple_layer_ids:
+        if enable_ple and layer_index + 1 in ple_layer_ids:
             self.ple: Qwen4ExpPLELayer | None = Qwen4ExpPLELayer(
                 config,
                 sorted(set(ple_layer_ids)).index(layer_index + 1),
@@ -193,9 +238,32 @@ class Qwen4ExpDecoderLayer(nn.Module):
             prefix=f"{prefix}.mlp",
             sequence_parallel=self.sequence_parallel,
         )
-        hc_config = _hc_config(vllm_config)
-        self.attn_hyper_connection = GatedResidual(hc_config)
-        self.mlp_hyper_connection = GatedResidual(hc_config)
+        hc = hc_config(vllm_config)
+        self.attn_hyper_connection = GatedResidual(hc)
+        self.mlp_hyper_connection = GatedResidual(hc)
+        self.hc_count = config.hc_count
+        self.hidden_size = config.hidden_size
+        self._hc_decode_mix_op = None
+        self._hc_decode_combine_mix_op = None
+        if hc.hc_per_branch_norm and config.hidden_size % 128 == 0:
+            self._hc_decode_mix_op = _build_hc_decode_mix_op(
+                config.hc_count,
+                config.hidden_size,
+                config.rms_norm_eps,
+                inject=True,
+            )
+            self._hc_decode_combine_mix_op = _build_hc_decode_combine_mix_op(
+                config.hc_count,
+                config.hidden_size,
+                config.rms_norm_eps,
+            )
+
+    def _can_use_hc_decode(self, x: torch.Tensor) -> bool:
+        return (
+            self._hc_decode_mix_op is not None
+            and x.device.type == "tpu"
+            and x.dtype == torch.bfloat16
+        )
 
     def forward(
         self,
@@ -218,6 +286,56 @@ class Qwen4ExpDecoderLayer(nn.Module):
             ple_out = ple_layer(hidden_states, ple_inputs, prev_windows)
             self.ple_cache.write(ple_inputs, prev_windows, ple_out)
             hidden_states = hidden_states + ple_out.output
+
+        # Fast fused Pallas HyperConnection path for decode-sized token buckets:
+        # replaces ~15 tiny XLA fusions per HC call with 2 VMEM-resident Pallas
+        # calls per layer (attn_mix + fused attn_combine/mlp_mix).
+        if self._can_use_hc_decode(hidden_states):
+            assert self._hc_decode_mix_op is not None
+            assert self._hc_decode_combine_mix_op is not None
+            ahc = self.attn_hyper_connection
+            mhc = self.mlp_hyper_connection
+            block_input, attn_inj = self._hc_decode_mix_op(
+                hidden_states,
+                ahc.hc_norm.weight,
+                ahc.input_mix_weight_down.weight,
+                ahc.input_mix_weight_up.weight,
+                ahc.block_inject_weight.weight,
+            )
+            attn_residual = hidden_states
+            if self.sequence_parallel:
+                if self.ple is not None:
+                    assert self.tp_rank is not None
+                    attn_residual = sp_shard(attn_residual, tp_rank=self.tp_rank)
+                    attn_inj = sp_shard(attn_inj, tp_rank=self.tp_rank)
+                else:
+                    block_input = sp_all_gather(block_input, num_tokens=num_tokens)
+
+            if self.layer_type == "linear_attention":
+                block_output = self.linear_attn(hidden_states=block_input)
+            else:
+                block_output = self.self_attn(
+                    positions=positions, hidden_states=block_input
+                )
+            if self.sequence_parallel:
+                block_output = sp_reduce_scatter(block_output)
+
+            mlp_input, mlp_inj, hidden_states = self._hc_decode_combine_mix_op(
+                attn_residual,
+                block_output,
+                attn_inj,
+                mhc.hc_norm.weight,
+                mhc.input_mix_weight_down.weight,
+                mhc.input_mix_weight_up.weight,
+                mhc.block_inject_weight.weight,
+            )
+            mlp_output = self.mlp(mlp_input, num_valid_tokens=num_valid_tokens)
+            res_3d = hidden_states.view(-1, self.hc_count, self.hidden_size)
+            out_3d = (
+                res_3d.float()
+                + mlp_output.float().unsqueeze(1) * mlp_inj.unsqueeze(-1)
+            )
+            return out_3d.to(hidden_states.dtype).reshape_as(hidden_states)
 
         # Step 2.1: HC for attention layer.
         block_input, residuals = self.attn_hyper_connection.mix(hidden_states)
@@ -281,6 +399,8 @@ class Qwen4ExpModel(nn.Module):
             tp_rank_buffer() if self.shard_input_embeds else None,
             persistent=False,
         )
+        spec_config = vllm_config.speculative_config
+        self._serves_mtp = spec_config is not None and spec_config.method == "mtp"
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
@@ -308,8 +428,17 @@ class Qwen4ExpModel(nn.Module):
         )
         # Reduces the hc_count streams to the single stream fed to lm_head.
         # It only mixes, so it has no block_inject_weight.
-        self.hyper_connection_mixer = GatedResidual(
-            _hc_config(vllm_config), use_combine=False
+        final_hc_cfg = hc_config(vllm_config)
+        self.hyper_connection_mixer = GatedResidual(final_hc_cfg, use_combine=False)
+        self._final_hc_decode_mix_op = (
+            _build_hc_decode_mix_op(
+                config.hc_count,
+                config.hidden_size,
+                config.rms_norm_eps,
+                inject=False,
+            )
+            if final_hc_cfg.hc_per_branch_norm and config.hidden_size % 128 == 0
+            else None
         )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -326,7 +455,7 @@ class Qwen4ExpModel(nn.Module):
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         if inputs_embeds is None:
             assert input_ids is not None
             inputs_embeds = self.embed_input_ids(input_ids)
@@ -344,13 +473,101 @@ class Qwen4ExpModel(nn.Module):
         num_valid_tokens = self._num_valid_tokens()
         for layer in self.layers:
             hidden_states = layer(positions, hidden_states, input_ids, num_valid_tokens)
-        hidden_states, _ = self.hyper_connection_mixer.mix(hidden_states)
+        if (
+            self._final_hc_decode_mix_op is not None
+            and hidden_states.device.type == "tpu"
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            fhc = self.hyper_connection_mixer
+            mixed = self._final_hc_decode_mix_op(
+                hidden_states,
+                fhc.hc_norm.weight,
+                fhc.input_mix_weight_down.weight,
+                fhc.input_mix_weight_up.weight,
+            )
+        else:
+            mixed, _ = self.hyper_connection_mixer.mix(hidden_states)
         if self.sequence_parallel:
-            hidden_states = sp_all_gather(hidden_states, num_tokens=positions.shape[-1])
-        return hidden_states
+            mixed = sp_all_gather(mixed, num_tokens=positions.shape[-1])
+        if self._serves_mtp:
+            aux_hidden_states = (
+                sp_all_gather(hidden_states, num_tokens=positions.shape[-1])
+                if self.sequence_parallel
+                else hidden_states
+            )
+            return mixed, [aux_hidden_states]
+        return mixed
 
 
-class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
+def _uses_default_kv_grouping(
+    vllm_config: VllmConfig,
+    kv_cache_spec: dict[str, KVCacheSpec],
+) -> bool:
+    """Whether vLLM's default KV grouping should handle ``kv_cache_spec``."""
+    if not kv_cache_spec or (
+        vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
+    ):
+        return True
+    return (
+        any(isinstance(spec, HiddenStateCacheSpec) for spec in kv_cache_spec.values())
+        or len({spec.page_size_bytes for spec in kv_cache_spec.values()}) != 1
+        or is_kv_cache_spec_uniform(kv_cache_spec)
+        or UniformTypeKVCacheSpecs.from_specs(kv_cache_spec) is not None
+    )
+
+
+def _best_hybrid_group_size(
+    vllm_config: VllmConfig,
+    buckets: dict[KVCacheSpec, list[str]],
+) -> int:
+    """Returns the candidate group size minimizing per-request layer-blocks."""
+    bucket_costs = [
+        (
+            len(layers),
+            cdiv(spec.max_memory_usage_bytes(vllm_config), spec.page_size_bytes),
+        )
+        for spec, layers in buckets.items()
+    ]
+    min_attn_group_size = max(
+        (
+            len(layers)
+            for spec, layers in buckets.items()
+            if isinstance(spec, FullAttentionSpec)
+        ),
+        default=1,
+    )
+    candidates = sorted(
+        {count for count, _ in bucket_costs if count >= min_attn_group_size},
+        reverse=True,
+    )
+
+    def per_request_layer_blocks(group_size: int) -> int:
+        return group_size * sum(
+            cdiv(count, group_size) * blocks for count, blocks in bucket_costs
+        )
+
+    return min(candidates, key=per_request_layer_blocks)
+
+
+def _check_qsa_caches_share_a_group(groups: list[KVCacheGroupSpec]) -> None:
+    """Rejects groups that separate a QSA layer's main and index caches."""
+    group_of = {
+        name: idx for idx, group in enumerate(groups) for name in group.layer_names
+    }
+    for name, idx in group_of.items():
+        if not name.endswith(".index_cache"):
+            continue
+        main_name = name.removesuffix(".index_cache") + ".attn"
+        main_idx = group_of.get(main_name)
+        if main_idx is not None and main_idx != idx:
+            raise ValueError(
+                f"QSA index cache {name} and main cache {main_name} are in "
+                "different KV cache groups, but Qwen4ExpQSA addresses both "
+                "through the main cache's block table."
+            )
+
+
+class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsKVCacheGrouping):
     """Text-only Qwen4Exp on TPU, also used for the vision-language arch."""
 
     packed_modules_mapping: ClassVar[dict[str, list[str]]] = {
@@ -396,7 +613,7 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
         positions: torch.Tensor,
         intermediate_tensors: object | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         if intermediate_tensors is not None:
             raise NotImplementedError("Qwen4Exp on TPU does not support PP")
         return self.model(input_ids, positions, inputs_embeds)
@@ -436,22 +653,38 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
     ) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:
         return MambaStateCopyFuncCalculator.gated_delta_net_state_copy_func()
 
+    @classmethod
+    def get_kv_cache_groups(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_spec: dict[str, KVCacheSpec],
+    ) -> list[KVCacheGroupSpec]:
+        """Cost-based hybrid KV grouping, also used for the vision-language arch."""
+        if _uses_default_kv_grouping(vllm_config, kv_cache_spec):
+            return default_get_kv_cache_groups(vllm_config, kv_cache_spec)
+        buckets: dict[KVCacheSpec, list[str]] = defaultdict(list)
+        for layer_name, spec in kv_cache_spec.items():
+            buckets[spec].append(layer_name)
+        best_size = _best_hybrid_group_size(vllm_config, buckets)
+        grouped_layers: list[list[str]] = []
+        for layers in buckets.values():
+            num_groups = cdiv(len(layers), best_size)
+            grouped_layers.extend(layers[idx::num_groups] for idx in range(num_groups))
+        init_logger(__name__).info_once(
+            "Qwen4Exp hybrid KV grouping selected group_size=%d (group_sizes=%s).",
+            best_size,
+            tuple(len(layers) for layers in grouped_layers),
+        )
+        groups = create_kv_cache_group_specs(kv_cache_spec, grouped_layers)
+        _check_qsa_caches_share_a_group(groups)
+        return groups
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        mapper = self.hf_to_vllm_mapper
-        modules = list(self.modules())
-        if not any(isinstance(module, Qwen4ExpPLELayer) for module in modules):
+        mapper = self.hf_to_vllm_mapper | drop_unused_indexer_mapper(self)
+        if not any(isinstance(module, Qwen4ExpPLELayer) for module in self.modules()):
             # The checkpoint keeps its PLE weights when ple_layer_ids is
             # overridden to [].
             mapper = mapper | WeightsMapper(orig_to_new_substr={".ple.": None})
-        if not any(
-            isinstance(module, Qwen4ExpAttention) and module.indexer is not None
-            for module in modules
-        ):
-            # Within dense_max_model_len QSA is dense attention (see
-            # Qwen4ExpAttention) and needs no indexer.
-            mapper = mapper | WeightsMapper(
-                orig_to_new_substr={".self_attn.indexer.": None}
-            )
         loaded = AutoWeightsLoader(self).load_weights(weights, mapper=mapper)
         for module in self.modules():
             if isinstance(module, Qwen4ExpPLETable):

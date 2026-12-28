@@ -48,6 +48,9 @@ from vllm_torchtpu.models.qwen4_exp.adapter.ple_state import (
     read_ple_state,
     write_ple_state,
 )
+from vllm_torchtpu.models.qwen4_exp.adapter.ple_table import (
+    build_compacted_chunked_gather_op,
+)
 from vllm_torchtpu.models.qwen4_exp.ops.ple import (
     MAX_INT64,
     dilated_short_conv,
@@ -71,9 +74,9 @@ if TYPE_CHECKING:
 
 _MIN_CONV_KERNEL_SIZE = 2
 
-# TPU gather overflows 32-bit element offsets when a single table exceeds ~2B
-# elements (e.g. 40M x 160 = 6.4B in FP8), returning out-of-bounds memory.
-_MAX_GATHER_ELEMENTS = 1 << 30
+# TPU gather overflows signed 32-bit element offsets at 2^31 (~2.14B) elements;
+# 16M * 128 = 2.048B stays strictly below 2^31 while cutting chunks from 9 -> 5.
+_MAX_GATHER_ELEMENTS = 16_000_000 * 128
 
 
 class _PLEAttnMetadata(Protocol):
@@ -137,6 +140,7 @@ class Qwen4ExpPLETable(PLEVocabParallelEmbedding):
         self.embedding_method = embedding_method
         self.output_dtype = torch.get_default_dtype()
         self._weight_chunks: nn.ParameterList | None = None
+        self._compact_gather_op = None
 
     def finalize_weights(self, max_elements: int = _MAX_GATHER_ELEMENTS) -> None:
         """Splits tables over ``max_elements``: TPU gather offsets are 32-bit."""
@@ -149,6 +153,15 @@ class Qwen4ExpPLETable(PLEVocabParallelEmbedding):
             for chunk in weight.split(chunk_rows, dim=0)
         ]
         self._weight_chunks = nn.ParameterList(chunks)
+        if (
+            isinstance(self.embedding_method, Qwen4ExpPLEFp8EmbeddingMethod)
+            and hasattr(self, "weight_scale")
+        ):
+            self._compact_gather_op = build_compacted_chunked_gather_op(
+                len(chunks),
+                output_dtype=self.output_dtype,
+                tp_size=self.tp_size,
+            )
         # Drop the monolithic 6.4 GB parameter so only the chunks stay in HBM.
         self.register_parameter("weight", None)
 
@@ -176,16 +189,30 @@ class Qwen4ExpPLETable(PLEVocabParallelEmbedding):
             )
             owned = (flat >= start) & (flat < end)
             flat = torch.where(owned, flat - start, 0)
-        rows = self._gather_rows(flat)
-        if owned is not None:
+        rows = self._gather_rows(flat, owned=owned)
+        if owned is not None and self._weight_chunks is None:
             rows = rows.masked_fill(~owned.unsqueeze(-1), 0)
         return rows.reshape(*ids.shape, self.embedding_dim)
 
-    def _gather_rows(self, flat: torch.Tensor) -> torch.Tensor:
-        """Look up and dequantize local rows, using chunked gather for large tables."""
+    def _gather_rows(
+        self, flat: torch.Tensor, *, owned: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Look up and dequantize local rows, using compacted chunked gather on TPU."""
         if self._weight_chunks is None:
             rows = self.embedding_method.embedding(self, flat)
             return self.embedding_method.dequantize(self, rows, self.output_dtype)
+        if flat.device.type == "tpu" and self._compact_gather_op is not None:
+            owned_mask = (
+                owned
+                if owned is not None
+                else torch.ones_like(flat, dtype=torch.bool)
+            )
+            return self._compact_gather_op(
+                flat.to(torch.int32),
+                owned_mask.to(torch.bool),
+                self.weight_scale,
+                *self._weight_chunks,
+            )
         rows = torch.zeros(
             (flat.shape[0], self.embedding_dim),
             dtype=self.output_dtype,
@@ -195,6 +222,8 @@ class Qwen4ExpPLETable(PLEVocabParallelEmbedding):
         for chunk in self._weight_chunks:
             end_chunk = offset + chunk.shape[0]
             in_chunk = (flat >= offset) & (flat < end_chunk)
+            if owned is not None:
+                in_chunk = in_chunk & owned
             chunk_rows = F.embedding(torch.where(in_chunk, flat - offset, 0), chunk)
             chunk_rows = self.embedding_method.dequantize(
                 self, chunk_rows, self.output_dtype

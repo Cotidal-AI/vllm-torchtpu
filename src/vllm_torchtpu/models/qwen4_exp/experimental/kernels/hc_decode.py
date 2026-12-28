@@ -48,7 +48,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-MAX_TOKENS = 512
+MAX_TOKENS = 32768
 _SINGLE_TILE_MAX = 128
 _ROW_CHUNK = 32
 
